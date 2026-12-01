@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GoZayaan Call QC</title>
+  <meta name="description" content="Upload GoZayaan call recordings, get AI quality scores with evidence, review them and download the QC sheet.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Noto+Sans+Bengali:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/css/style.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230B2A6F'/%3E%3Cpath d='M9 17h3v-6H9zm5 4h3V7h-3zm5-3h3v-8h-3z' fill='%23fff'/%3E%3C/svg%3E">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar__inner">
+      <a class="brand" href="/">
+        <span class="brand__mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M4 13h2.5V9H4zm4.5 4H11V5H8.5zm4.5-3h2.5V8H13zm4.5 2H20v-6h-2.5z"/></svg>
+        </span>
+        <span class="brand__text"><strong>GoZayaan</strong><span>Call QC</span></span>
+      </a>
+      <nav class="tabs" role="tablist">
+        <button class="tab is-active" data-view="evaluate" role="tab">Evaluate calls</button>
+        <button class="tab" data-view="history" role="tab">History</button>
+      </nav>
+      <div class="topbar__actions">
+        <button class="icon-btn" id="keyBtn" title="API key" hidden>
+          <svg viewBox="0 0 24 24"><path d="M14 7a5 5 0 1 0-4.6 7l2.1 2.1H14V18h2v2h4v-3.4l-6.3-6.3A5 5 0 0 0 14 7zm-5 0a2 2 0 1 1-4 0 2 2 0 0 1 4 0z"/></svg>
+        </button>
+        <a class="topbar__link" href="/docs" target="_blank" rel="noopener">API docs</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="page">
+    <!-- ============================ EVALUATE ============================ -->
+    <section id="view-evaluate" class="view is-active">
+      <div class="hero">
+        <div>
+          <h1>Score call recordings</h1>
+          <p>Upload one or more recordings. Each call is scored on the 10-point QC sheet with the reason and the exact words behind every mark.</p>
+        </div>
+      </div>
+
+      <div class="card upload-card">
+        <label class="dropzone" id="dropzone" for="fileInput">
+          <input type="file" id="fileInput" accept=".mp3,.wav,.m4a,.ogg,audio/*" multiple hidden>
+          <span class="dropzone__icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M12 3a4 4 0 0 0-4 4v5a4 4 0 0 0 8 0V7a4 4 0 0 0-4-4zm-6 9a6 6 0 0 0 12 0h2a8 8 0 0 1-7 7.9V22h-2v-2.1A8 8 0 0 1 4 12z"/></svg>
+          </span>
+          <span class="dropzone__title">Drop recordings here or <u>browse</u></span>
+          <span class="dropzone__hint">MP3, WAV, M4A or OGG · several files at once</span>
+        </label>
+
+        <div id="pending" class="pending" hidden>
+          <div class="pending__head">
+            <h2><span id="pendingCount">0</span> recording(s) ready</h2>
+            <button class="link-btn" id="clearPending">Remove all</button>
+          </div>
+
+          <div class="shared">
+            <p class="shared__label">Applies to every file (optional)</p>
+            <div class="grid-3">
+              <label class="field"><span>Agent name</span><input id="allAgentName" placeholder="Detected from the call if blank"></label>
+              <label class="field"><span>Agent ID</span><input id="allAgentId" placeholder="e.g. GZ-1042"></label>
+              <label class="field"><span>Call date</span><input id="allCallDate" type="date"></label>
+            </div>
+          </div>
+
+          <div class="file-table" id="fileTable"></div>
+
+          <div class="pending__foot">
+            <p class="muted small">About 30–90 seconds per call. You can keep working while calls are scored.</p>
+            <button class="btn btn--primary btn--lg" id="submitBtn">
+              <svg viewBox="0 0 24 24"><path d="M4 12l1.4 1.4L11 7.8V20h2V7.8l5.6 5.6L20 12l-8-8z"/></svg>
+              Evaluate <span id="submitCount"></span>
+            </button>
+          </div>
+          <div class="upload-progress" id="uploadProgress" hidden>
+            <div class="upload-progress__bar"><span id="uploadBar"></span></div>
+            <span class="small" id="uploadLabel">Uploading…</span>
+          </div>
+        </div>
+      </div>
+
+      <div id="sessionWrap" hidden>
+        <div class="section-head">
+          <div>
+            <h2>This session</h2>
+            <p class="muted small" id="sessionStats"></p>
+          </div>
+          <div class="section-head__actions">
+            <button class="btn btn--ghost" id="clearSession">Clear list</button>
+            <button class="btn btn--primary" id="exportSession">
+              <svg viewBox="0 0 24 24"><path d="M5 20h14v-2H5zm7-3 6-6-1.4-1.4-3.6 3.6V3h-2v10.2L7.4 9.6 6 11z"/></svg>
+              Download Excel
+            </button>
+          </div>
+        </div>
+        <div class="summary-tiles" id="summaryTiles"></div>
+        <div class="eval-list" id="sessionList"></div>
+      </div>
+    </section>
+
+    <!-- ============================ HISTORY ============================ -->
+    <section id="view-history" class="view">
+      <div class="hero">
+        <div>
+          <h1>Evaluation history</h1>
+          <p>Every call scored so far. Filter, open any call, or export the QC sheet for a period.</p>
+        </div>
+      </div>
+      <div class="card filters">
+        <label class="field"><span>Agent</span><input id="fAgent" placeholder="Name or ID"></label>
+        <label class="field"><span>Recording ID</span><input id="fRecording" placeholder="e.g. 612865"></label>
+        <label class="field"><span>From</span><input id="fFrom" type="date"></label>
+        <label class="field"><span>To</span><input id="fTo" type="date"></label>
+        <label class="field"><span>Status</span>
+          <select id="fStatus">
+            <option value="">All</option><option value="completed">Completed</option>
+            <option value="processing">Processing</option><option value="queued">Queued</option><option value="failed">Failed</option>
+          </select>
+        </label>
+        <label class="field field--check"><input type="checkbox" id="fReview"><span>Needs review only</span></label>
+        <div class="filters__actions">
+          <button class="btn btn--ghost" id="fReset">Reset</button>
+          <button class="btn btn--secondary" id="fApply">Search</button>
+        </div>
+      </div>
+
+      <div class="section-head">
+        <p class="muted small" id="historyStats"></p>
+        <div class="section-head__actions">
+          <button class="btn btn--ghost" id="exportSelected" disabled>Excel: selected (<span id="selCount">0</span>)</button>
+          <button class="btn btn--primary" id="exportFiltered">
+            <svg viewBox="0 0 24 24"><path d="M5 20h14v-2H5zm7-3 6-6-1.4-1.4-3.6 3.6V3h-2v10.2L7.4 9.6 6 11z"/></svg>
+            Excel: date range
+          </button>
+        </div>
+      </div>
+      <div class="card table-card">
+        <table class="htable">
+          <thead>
+            <tr>
+              <th class="w-check"><input type="checkbox" id="selAll" aria-label="Select all"></th>
+              <th>Call date</th><th>Recording</th><th>Agent</th><th>Status</th><th class="num">Score</th><th>Flags</th><th></th>
+            </tr>
+          </thead>
+          <tbody id="historyBody"></tbody>
+        </table>
+        <div class="pager">
+          <button class="btn btn--ghost btn--sm" id="prevPage">← Newer</button>
+          <span class="small muted" id="pageLabel"></span>
+          <button class="btn btn--ghost btn--sm" id="nextPage">Older →</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ============================ DETAIL DRAWER ============================ -->
+  <div class="drawer" id="drawer" aria-hidden="true">
+    <div class="drawer__backdrop" data-close></div>
+    <aside class="drawer__panel" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+      <div class="drawer__head">
+        <div>
+          <p class="eyebrow" id="drawerEyebrow"></p>
+          <h2 id="drawerTitle">Call details</h2>
+        </div>
+        <div class="drawer__head-actions">
+          <button class="btn btn--ghost btn--sm" id="rerunBtn" title="Score this recording again with the current rules">Re-score</button>
+          <button class="btn btn--secondary btn--sm" id="drawerExport">Excel</button>
+          <button class="icon-btn icon-btn--dark" data-close aria-label="Close">
+            <svg viewBox="0 0 24 24"><path d="M6.4 5 5 6.4 10.6 12 5 17.6 6.4 19l5.6-5.6 5.6 5.6 1.4-1.4-5.6-5.6L19 6.4 17.6 5 12 10.6z"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="drawer__body" id="drawerBody"></div>
+    </aside>
+  </div>
+
+  <!-- API key dialog -->
+  <dialog class="modal" id="keyDialog">
+    <form method="dialog" class="modal__body" id="keyForm">
+      <h3>API key required</h3>
+      <p class="muted small">This server is protected. Enter the X-API-Key you were given; it is saved in this browser only.</p>
+      <label class="field"><span>API key</span><input id="keyInput" type="password" autocomplete="off" required></label>
+      <div class="modal__actions">
+        <button class="btn btn--ghost" value="cancel" formnovalidate>Cancel</button>
+        <button class="btn btn--primary" value="ok">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+
+  <script src="/static/js/app.js"></script>
+</body>
+</html>

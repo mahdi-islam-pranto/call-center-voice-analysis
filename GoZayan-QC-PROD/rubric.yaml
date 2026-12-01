@@ -1,0 +1,181 @@
+# =============================================================================
+# GoZayaan QC scorecard
+#
+# 10 criteria. Each is scored Good = 1, Average = 0.5, Bad = 0.
+# Total score = sum of the 10 criteria (0 - 10).
+#
+# This file is read by the prompt, the API (GET /qc/criteria) and the Excel
+# export, so a change here applies everywhere. Edit it when the GoZayaan QA
+# team changes what a criterion means. Case-by-case decisions ("in this kind
+# of call we rate X as Average") belong in knowledge/calibration_rulings.md.
+#
+# Fields per criterion:
+#   key         stable id used by the API and database - NEVER rename it
+#   name        column header in GoZayaan's QC sheet
+#   question    the question the human QA answers
+#   look_for    what the QA listens for (the AI uses this as its checklist)
+#   good / average / bad   what each score means
+#   notes       extra guidance (optional)
+# =============================================================================
+
+scores:
+  Good: 1
+  Average: 0.5
+  Bad: 0
+
+# QA Satisfaction is set in code from the other 9 criteria (GoZayaan QA applied exactly this on
+# every call in the first sample). Set enabled: false to let the AI judge it instead.
+#   all other 9 Good                          -> Good
+#   other 9 total >= average_if_others_at_least -> Average
+#   otherwise                                  -> Bad
+qa_satisfaction_rule:
+  enabled: true
+  criterion: qa_satisfaction
+  average_if_others_at_least: 7.5
+
+# GoZayaan call types, as written in the "Call Type" column of the QC sheet.
+# The AI picks one of these. Add the full list from the QA team here.
+call_types:
+  - New Booking Enquiry
+  - Child/Infant Add
+  - Date Change
+  - Cancelation Follow-Up
+  - Refund Follow-Up
+  - Payment Issue
+  - Ticket/Voucher Not Received
+  - After Booking Confirmation Complain
+  - Hotel Booking
+  - Tour Details
+  - Tour Outbound Call
+  - Visa Enquiry
+  - Other
+
+criteria:
+  - key: greeting
+    name: Greeting Opening/Ending
+    question: Did the agent greet the customer using the company's standard greeting?
+    look_for:
+      - Opening salutation, own name and GoZayaan, offer of help (see the standard script in the knowledge base)
+      - Before ending, asked whether the customer needs any further help
+      - Standard closing with own name and GoZayaan; did not cut the customer off
+    good: An opening with salutation and GoZayaan, and a polite closing. Small omissions (own name not said, no further-help question) are still Good.
+    average: Opening or closing clearly rushed or missing most of the standard script.
+    bad: Opening or closing missing altogether, or the agent ended the call abruptly.
+    notes:
+      - How the words are pronounced is judged under Language Proficiency, not here.
+      - If the recording clearly starts mid-call or is cut by the system, judge only what exists and say so.
+
+  - key: active_listening
+    name: Active Listening
+    question: Did the agent listen attentively, understand customer needs, and ask relevant questions for clarification?
+    look_for:
+      - Let the customer finish; no talking over them
+      - Did NOT ask again for something the customer had already said clearly
+      - Asked relevant clarifying questions (booking ID, dates, passengers, what exactly went wrong)
+      - Every customer question or concern was addressed
+      - 
+    good: Understood the need first time, no repeated questions, every concern addressed.
+    average: One lapse - one interruption, one avoidable clarification, or one concern only partly addressed.
+    bad: Asked again for information the customer had already clearly given, misunderstood the need, or ignored a customer concern.
+
+  - key: product_knowledge
+    name: Product/Service Knowledge
+    question: Did the agent have proper understanding of the product and knowledge?
+    look_for:
+      - Every fact about fares, fees, service charges, refund / date change / cancellation rules, packages, hotels, EMI, documents and processes matches the GoZayaan knowledge base
+      - Checked the system before stating facts - did not guess or state assumptions as facts
+      - Used available tools to give the customer the information they asked for (e.g. searched a fare to give an estimate)
+      - Knew and gave the information the knowledge base provides for the customer's question
+      - Answered routine questions confidently
+    good: Accurate and confident; facts checked before stating them; the customer got the information they asked for.
+    average: Correct overall but incomplete - could have checked and given the customer an answer or estimate and did not, or hesitant on routine points.
+    bad: Stated wrong information, or stated something as fact without checking it (prices, availability, comparisons), or could not answer routine questions.
+
+  - key: solution_explanation
+    name: Solution Explanation
+    question: Did the agent clearly explain the solution to the customer?
+    look_for:
+      - Explained the solution / next steps clearly and in the order of the process in the GoZayaan knowledge base
+      - Gave the specifics - amounts, timelines, what the customer must do
+      - Set correct expectations - no promise the process does not support
+    good: The customer clearly knows what will happen, when, how much, and what to do - and it matches the GoZayaan process.
+    average: Explained, but missing a specific (amount, estimate, timeline or next step) or not fully clear.
+    bad: Explained the wrong process, promised something the process does not support, or left the customer not knowing what happens next.
+
+  - key: no_assistance
+    name: No Assistance
+    question: Did the agent handle the call independently without requiring additional assistance?
+    look_for:
+      - No consultation with a colleague / supervisor about a routine matter
+      - No long or repeated holds that suggest the agent was looking for help to answer
+      - Answered the customer's questions without needing someone else
+    good: Handled the call independently; holds (if any) were short and productive.
+    average: Long or repeated hold(s) without a productive outcome, or one consultation on a non-routine matter.
+    bad: Needed help on routine matters, consulted more than once, or handed the call over because they could not handle it.
+    notes:
+      - A policy-required escalation (to finance, airline, supervisor) is judged under Escalation, not here.
+
+  - key: politeness_empathy
+    name: Politeness and Empathy
+    question: Was the agent courteous, respectful and empathetic throughout the call?
+    look_for:
+      - Respectful register (স্যার / ম্যাডাম, আপনি) and courteous phrases throughout
+      - Acknowledged the customer's situation with an empathy statement when it called for one (missed flight, cancellation, complaint, money at stake)
+      - Hold etiquette - asked before holding, thanked after; no excuses such as blaming the network
+      - Warm, patient tone - no irritation, arguing or blaming the customer
+    good: Respectful and warm throughout; empathy shown where the situation called for it.
+    average: Polite but empathy missing where it was needed, poor hold etiquette, or flat / mechanical.
+    bad: Rude, irritated, dismissive, argumentative or blamed the customer.
+    notes:
+      - Judge tone from the AUDIO.
+      - "The question in GoZayaan's sheet header for this column is a copy-paste of Escalation's; this definition is the intended one."
+
+  - key: language_proficiency
+    name: Language Proficiency
+    question: Did the agent demonstrate clear pronunciation and maintain a consistent accent?
+    look_for:
+      - Correct pronunciation of English and Arabic words used on the call (airline names, travel terms, salutation) - e.g. "Air Astra" not "ear astra"
+      - Energetic, clear voice - not lethargic, sleepy or mumbling
+      - Consistent standard Bangla accent; correct sentence construction
+      - No habitual filler phrases (e.g. repeatedly saying "চেক করছি" while still talking, not actually checking)
+    good: Clear, energetic, correctly pronounced speech for the whole call.
+    average: One or two minor pronunciation slips, or a noticeable habitual filler phrase.
+    bad: Several mispronounced words, or a clearly mispronounced common word (brand, airline, salutation, travel term), or a lethargic / low-energy voice.
+    notes:
+      - Judge from the AUDIO, not the transcript - the transcript does not show pronunciation.
+      - GoZayaan QA is strict on this criterion. Natural Bangla-English code-switching is NOT a fault; mispronouncing the English word is.
+
+  - key: first_contact_resolution
+    name: First Contact Resolution
+    question: Did the agent resolve the customer's issue during the first interaction?
+    look_for:
+      - The customer's need was resolved, or everything on GoZayaan's side was done on this call
+      - The customer will not need to call again because of something the agent missed or got wrong
+    good: Resolved, or fully actioned with only third-party processing left and clearly explained.
+    average: Partly resolved - something the agent could have given (an estimate, a check, a detail) was left open, or the outcome is still pending.
+    bad: Not resolved, or resolved on a wrong process so the customer will have to call again.
+
+  - key: escalation
+    name: Escalation
+    question: Did the agent follow proper procedures for escalating the issue if needed?
+    look_for:
+      - Recognised when the issue needed escalation / the internal team (refund amount missing, hotel / airline problem, complaint)
+      - Told the customer what is being escalated, to whom, and when they will hear back
+      - Did not escalate something they should handle themselves
+    good: Escalation was not needed, OR it was needed and handled by the procedure.
+    average: Escalated, or should have checked with / escalated to the team, but the handling or explanation was incomplete.
+    bad: A needed escalation was not done, or a supervisor request was refused.
+    notes:
+      - When nothing needed escalating, rate Good (GoZayaan does not use N/A).
+
+  - key: qa_satisfaction
+    name: QA Satisfaction
+    question: Was the QA examiner satisfied with the call?
+    look_for:
+      - The call would be used as a model call - nothing to coach
+      - No process mistake, misinformation or customer left without a clear outcome
+    good: A model call - nothing the QA would coach.
+    average: Acceptable, but there are points to coach.
+    bad: Not satisfied - a process mistake, misinformation, or several weaknesses in one call.
+    notes:
+      - This is the QA's overall judgement of the call. See the calibration rulings for how GoZayaan QA applies it.

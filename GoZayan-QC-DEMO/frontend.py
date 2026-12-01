@@ -39,7 +39,7 @@ st.markdown("""
 # ─────────────────────────────────────────────
 with st.sidebar:
     st.header("Settings")
-    api_url = st.text_input("API URL", value="http://localhost:8000").strip().rstrip("/")
+    api_url = st.text_input("API URL", value="http://138.252.115.100:6041").strip().rstrip("/")
     timeout = st.number_input("Max wait for a batch (s)", min_value=60, max_value=7200, value=1800, step=60)
     double_check = st.toggle(
         "Consistency check", value=False,

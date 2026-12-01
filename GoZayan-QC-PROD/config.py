@@ -1,0 +1,163 @@
+"""
+Runtime settings (.env) and loaders for the files that define how calls are judged:
+
+    rubric.yaml                        the 10 criteria, score meanings, call types
+    knowledge/*.md                     GoZayaan policies + QA calibration rulings
+    knowledge/reference_calls.jsonl    calls the QA team scored, used as examples
+
+Everything that changes the AI's judgement lives in those files, not in code,
+so improving the AI = editing them. prompts.prompt_version() hashes the resulting
+prompts; it is stored with every evaluation so accuracy can be compared before and
+after a change. Knowledge files are re-read for every call; restart after editing rubric.yaml.
+"""
+import json
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+from dotenv import load_dotenv
+
+load_dotenv()
+
+BASE_DIR = Path(__file__).resolve().parent
+
+BRAND_NAME = os.environ.get("QC_BRAND_NAME", "GoZayaan")
+
+# Pass 1 = listening (transcript, events, voice), pass 2 = scoring.
+LISTENING_MODEL = os.environ.get("QC_LISTENING_MODEL", "gemini-3.1-flash-lite")
+SCORING_MODEL = os.environ.get("QC_SCORING_MODEL", "gemini-3.5-flash")
+LISTENING_THINKING = os.environ.get("QC_LISTENING_THINKING", "low")
+SCORING_THINKING = os.environ.get("QC_SCORING_THINKING", "medium")
+TEMPERATURE = os.environ.get("QC_TEMPERATURE", "").strip()  # blank = model default (recommended for Gemini 3+)
+LLM_RETRIES = int(os.environ.get("QC_LLM_RETRIES", "2"))
+
+MAX_CONCURRENT_CALLS = int(os.environ.get("QC_MAX_CONCURRENCY", "4"))
+MAX_UPLOAD_MB = int(os.environ.get("QC_MAX_UPLOAD_MB", "20"))
+MAX_BATCH_FILES = int(os.environ.get("QC_MAX_BATCH_FILES", "50"))
+
+# Comma-separated keys the wallboard must send in the X-API-Key header. Empty = no auth (local dev only).
+API_KEYS = {k.strip() for k in os.environ.get("QC_API_KEYS", "").split(",") if k.strip()}
+
+DATA_DIR = Path(os.environ.get("QC_DATA_DIR", BASE_DIR / "data"))
+DB_PATH = DATA_DIR / "qc.db"
+RECORDINGS_DIR = DATA_DIR / "recordings"  # kept so a call can be re-scored after the rules improve
+KNOWLEDGE_DIR = Path(os.environ.get("QC_KNOWLEDGE_DIR", BASE_DIR / "knowledge"))
+RUBRIC_PATH = BASE_DIR / "rubric.yaml"
+REFERENCE_CALLS_PATH = KNOWLEDGE_DIR / "reference_calls.jsonl"
+MAX_REFERENCE_CALLS = int(os.environ.get("QC_MAX_REFERENCE_CALLS", "30"))
+
+# GoZayaan agent knowledge base (large) - used for Product/Service Knowledge and Solution Explanation.
+#   sections: the listening pass picks the relevant sections; only those are sent (default, cheap)
+#   full:     the whole knowledge base is sent with every call
+KB_PATH = KNOWLEDGE_DIR / os.environ.get("QC_KB_FILE", "knowledge_base.md")
+KB_MODE = os.environ.get("QC_KB_MODE", "sections").strip().lower()
+KB_ALWAYS_INCLUDE = [s.strip() for s in os.environ.get("QC_KB_ALWAYS_INCLUDE", "A.9,R.1,R.3").split(",") if s.strip()]
+KB_MAX_SECTIONS = int(os.environ.get("QC_KB_MAX_SECTIONS", "10"))
+
+# A hold at least this long is reported as a long hold.
+LONG_HOLD_SECONDS = 60
+DEAD_AIR_SECONDS = 8
+
+
+# ---------------------------------------------------------------------------
+# Rubric
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Criterion:
+    key: str
+    name: str
+    question: str
+    look_for: list[str]
+    good: str
+    average: str
+    bad: str
+    notes: list[str] = field(default_factory=list)
+
+
+def _load_rubric() -> tuple[list[Criterion], dict[str, float], list[str], dict]:
+    data = yaml.safe_load(RUBRIC_PATH.read_text(encoding="utf-8"))
+    rule = data.get("qa_satisfaction_rule") or {}
+    rule = rule if rule.get("enabled") and rule.get("criterion") in {c["key"] for c in data["criteria"]} else {}
+    criteria = [Criterion(**{**c, "notes": c.get("notes") or []}) for c in data["criteria"]]
+    keys = [c.key for c in criteria]
+    if len(set(keys)) != len(keys):
+        raise ValueError("rubric.yaml: criterion keys must be unique.")
+    scores = {label: float(v) for label, v in data["scores"].items()}
+    call_types = list(data.get("call_types") or ["Other"])
+    if "Other" not in call_types:
+        call_types.append("Other")
+    return criteria, scores, call_types, rule
+
+
+CRITERIA, SCORES, CALL_TYPES, QA_SATISFACTION_RULE = _load_rubric()
+CRITERION_BY_KEY = {c.key: c for c in CRITERIA}
+MAX_SCORE = len(CRITERIA) * max(SCORES.values())
+
+
+# ---------------------------------------------------------------------------
+# Knowledge base and reference calls
+# ---------------------------------------------------------------------------
+
+
+def _clean_markdown(text: str) -> str:
+    """Drops // comment lines, blank lines, and headings with nothing under them."""
+    lines = [l for l in text.splitlines() if l.strip() and not l.lstrip().startswith("//")]
+    kept = []
+    for i, line in enumerate(lines):
+        is_heading = line.lstrip().startswith("#")
+        next_is_content = i + 1 < len(lines) and not lines[i + 1].lstrip().startswith("#")
+        if not is_heading or next_is_content:
+            kept.append(("\n" if is_heading and kept else "") + line)
+    return "\n".join(kept).strip()
+
+
+def load_knowledge() -> tuple[str, str]:
+    """Returns (policies, calibration rulings). Every .md file except the rulings counts as policy."""
+    policies, rulings = [], ""
+    for path in sorted(KNOWLEDGE_DIR.glob("*.md")):
+        if path.resolve() == KB_PATH.resolve():
+            continue  # the large knowledge base is handled by kb.py
+        text = _clean_markdown(path.read_text(encoding="utf-8"))
+        if not text:
+            continue
+        if path.name == "calibration_rulings.md":
+            rulings = text
+        else:
+            policies.append(text)
+    return "\n\n".join(policies), rulings
+
+
+def load_reference_calls() -> list[dict]:
+    """Most recent MAX_REFERENCE_CALLS reference calls (one JSON object per line)."""
+    if not REFERENCE_CALLS_PATH.exists():
+        return []
+    refs = {}
+    for line in REFERENCE_CALLS_PATH.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            ref = json.loads(line)
+            refs.pop(ref["recording_id"], None)  # a later line for the same recording replaces the earlier one
+            if not ref.get("removed"):
+                refs[ref["recording_id"]] = ref
+    return list(refs.values())[-MAX_REFERENCE_CALLS:]
+
+
+def public_criteria() -> dict:
+    return {
+        "brand_name": BRAND_NAME,
+        "scores": SCORES,
+        "max_score": MAX_SCORE,
+        "call_types": CALL_TYPES,
+        "qa_satisfaction_rule": QA_SATISFACTION_RULE or None,
+        "knowledge_base": {"file": KB_PATH.name, "exists": KB_PATH.exists(), "mode": KB_MODE,
+                           "always_included_sections": KB_ALWAYS_INCLUDE,
+                           "used_for": ["product_knowledge", "solution_explanation"]},
+        "criteria": [
+            {"key": c.key, "name": c.name, "question": c.question, "look_for": c.look_for,
+             "good": c.good, "average": c.average, "bad": c.bad}
+            for c in CRITERIA
+        ],
+        "models": {"listening": LISTENING_MODEL, "scoring": SCORING_MODEL},
+    }
