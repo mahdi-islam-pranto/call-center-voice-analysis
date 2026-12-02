@@ -34,11 +34,16 @@ CREATE TABLE IF NOT EXISTS evaluations (
     usage_json      TEXT,
     total_score     REAL,
     needs_review    INTEGER,
-    result_json     TEXT
+    result_json     TEXT,
+    input_tokens    INTEGER,
+    output_tokens   INTEGER,
+    total_tokens    INTEGER,
+    cost_usd        REAL
 );
 CREATE INDEX IF NOT EXISTS ix_eval_recording ON evaluations(recording_id);
 CREATE INDEX IF NOT EXISTS ix_eval_date ON evaluations(call_date);
 CREATE INDEX IF NOT EXISTS ix_eval_agent ON evaluations(agent_name);
+CREATE INDEX IF NOT EXISTS ix_eval_created ON evaluations(created_at);
 
 CREATE TABLE IF NOT EXISTS human_reviews (
     recording_id          TEXT PRIMARY KEY,
@@ -77,7 +82,32 @@ def init_db() -> None:
     config.RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
     with connect() as conn:
         conn.execute("PRAGMA journal_mode=WAL")
+        _migrate(conn)
         conn.executescript(SCHEMA)
+
+
+_USAGE_COLUMNS = {"input_tokens": "INTEGER", "output_tokens": "INTEGER", "total_tokens": "INTEGER", "cost_usd": "REAL"}
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Adds the token/cost columns to a database created before they existed, filled from usage_json."""
+    existing = {r["name"] for r in conn.execute("PRAGMA table_info(evaluations)")}
+    if not existing:
+        return  # new database: SCHEMA creates everything
+    added = [c for c in _USAGE_COLUMNS if c not in existing]
+    for column in added:
+        conn.execute(f"ALTER TABLE evaluations ADD COLUMN {column} {_USAGE_COLUMNS[column]}")
+    if added:
+        rows = conn.execute("SELECT id, usage_json FROM evaluations WHERE usage_json IS NOT NULL").fetchall()
+        for row in rows:
+            conn.execute("UPDATE evaluations SET input_tokens = ?, output_tokens = ?, total_tokens = ?, cost_usd = ? "
+                         "WHERE id = ?", (*_usage_columns(json.loads(row["usage_json"])).values(), row["id"]))
+
+
+def _usage_columns(usage: Optional[dict]) -> dict:
+    usage = usage or {}
+    return {"input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens"),
+            "total_tokens": usage.get("total_tokens"), "cost_usd": usage.get("cost_usd")}
 
 
 # ---------------------------------------------------------------------------
@@ -98,6 +128,8 @@ def create_evaluation(recording_id: Optional[str], agent_name: Optional[str], ag
 
 
 def update_evaluation(eval_id: str, **fields: Any) -> None:
+    if "usage" in fields:
+        fields.update(_usage_columns(fields["usage"]))
     for key in ("models", "usage", "result"):
         if key in fields:
             value = fields.pop(key)
@@ -176,6 +208,48 @@ def list_evaluations(limit: int = 50, offset: int = 0, include_result: bool = Fa
             f"SELECT * FROM evaluations{where} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?", (*args, limit, offset)
         ).fetchall()
     return [_evaluation_row(r, include_result) for r in rows], total
+
+
+def audio_paths_in_use() -> set[str]:
+    """Recordings of evaluations that are queued or processing (must not be deleted)."""
+    with connect() as conn:
+        rows = conn.execute("SELECT DISTINCT audio_path FROM evaluations "
+                            "WHERE status IN ('queued', 'processing') AND audio_path IS NOT NULL").fetchall()
+    return {r["audio_path"] for r in rows}
+
+
+def usage_summary(date_from: Optional[str] = None, date_to: Optional[str] = None, group_by: str = "day") -> dict:
+    """
+    Gemini tokens and cost by day or month of processing (created_at, not call date). Failed evaluations
+    count too: Gemini bills the requests made before the failure.
+    """
+    width = 7 if group_by == "month" else 10
+    where, args = ["total_tokens IS NOT NULL"], []
+    if date_from:
+        where.append("substr(created_at, 1, 10) >= ?"); args.append(date_from)
+    if date_to:
+        where.append("substr(created_at, 1, 10) <= ?"); args.append(date_to)
+    cols = """COUNT(*) AS evaluations,
+              SUM(status = 'completed') AS completed,
+              SUM(status = 'failed') AS failed,
+              COALESCE(SUM(input_tokens), 0) AS input_tokens,
+              COALESCE(SUM(output_tokens), 0) AS output_tokens,
+              COALESCE(SUM(total_tokens), 0) AS total_tokens,
+              ROUND(COALESCE(SUM(cost_usd), 0), 6) AS cost_usd,
+              SUM(cost_usd IS NULL) AS unpriced_evaluations"""
+    sql_where = " WHERE " + " AND ".join(where)
+    with connect() as conn:
+        periods = conn.execute(
+            f"SELECT substr(created_at, 1, {width}) AS period, {cols} FROM evaluations{sql_where} "
+            "GROUP BY period ORDER BY period DESC", args).fetchall()
+        total = dict(conn.execute(f"SELECT {cols} FROM evaluations{sql_where}", args).fetchone())
+    for key in ("completed", "failed", "unpriced_evaluations"):
+        total[key] = total[key] or 0
+    done = total["completed"]
+    total["avg_tokens_per_completed_call"] = round(total["total_tokens"] / done) if done else None
+    total["avg_cost_usd_per_completed_call"] = round(total["cost_usd"] / done, 6) if done else None
+    return {"group_by": "month" if width == 7 else "day", "date_from": date_from, "date_to": date_to,
+            "total": total, "periods": [dict(r) for r in periods]}
 
 
 def unfinished_evaluations() -> list[dict]:

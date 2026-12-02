@@ -39,7 +39,7 @@ class CallMeta:
 @dataclass
 class EvaluationOutcome:
     result: QCResult
-    usage: dict[str, int]
+    usage: dict
     prompt_version: str
     models: dict[str, str]
 
@@ -61,11 +61,50 @@ def _build_llm(model: str, thinking_level: str = "") -> ChatGoogleGenerativeAI:
     return ChatGoogleGenerativeAI(**kwargs)
 
 
-def _add_usage(total: dict[str, int], raw_message) -> None:
-    usage = getattr(raw_message, "usage_metadata", None) or {}
-    for key, value in usage.items():
-        if isinstance(value, int):
-            total[key] = total.get(key, 0) + value
+_TOKEN_KEYS = ("input_tokens", "output_tokens", "reasoning_tokens", "total_tokens")
+
+
+def _add_usage(bucket: dict, raw_message) -> None:
+    """Adds one Gemini request (including schema retries) to a pass's usage. output_tokens includes reasoning."""
+    meta = getattr(raw_message, "usage_metadata", None) or {}
+    bucket["requests"] = bucket.get("requests", 0) + 1
+    for key in ("input_tokens", "output_tokens", "total_tokens"):
+        bucket[key] = bucket.get(key, 0) + int(meta.get(key) or 0)
+    reasoning = int((meta.get("output_token_details") or {}).get("reasoning") or 0)
+    bucket["reasoning_tokens"] = bucket.get("reasoning_tokens", 0) + reasoning
+
+
+def _pass_usage(usage: dict, name: str, model: str) -> dict:
+    return usage.setdefault(name, {"model": model, "requests": 0, **{k: 0 for k in _TOKEN_KEYS}})
+
+
+def summarize_usage(passes: dict, audio_seconds: Optional[float]) -> dict:
+    """
+    Per-pass token counts -> what is saved with the evaluation: totals, per pass, and cost in USD
+    (null when the prices are not set in .env). Every request sends the whole recording, so audio
+    tokens = AUDIO_TOKENS_PER_SECOND x duration x requests (an estimate; Gemini reports one input total).
+    """
+    summary: dict[str, Any] = {k: 0 for k in _TOKEN_KEYS}
+    summary.update(audio_input_tokens=0, requests=0, cost_usd=None, passes={})
+    costs = []
+    for name, b in passes.items():
+        b = dict(b)
+        per_request = round(config.AUDIO_TOKENS_PER_SECOND * audio_seconds) if audio_seconds else 0
+        b["audio_input_tokens"] = min(b["input_tokens"], per_request * b["requests"])
+        price = config.PRICES.get(name) or {}
+        b["cost_usd"] = None
+        if price.get("input") is not None and price.get("output") is not None:
+            audio_price = price["audio_input"] if price.get("audio_input") is not None else price["input"]
+            b["cost_usd"] = round(((b["input_tokens"] - b["audio_input_tokens"]) * price["input"]
+                                   + b["audio_input_tokens"] * audio_price
+                                   + b["output_tokens"] * price["output"]) / 1_000_000, 6)
+        costs.append(b["cost_usd"])
+        for key in (*_TOKEN_KEYS, "audio_input_tokens", "requests"):
+            summary[key] += b[key]
+        summary["passes"][name] = b
+    if costs and all(c is not None for c in costs):
+        summary["cost_usd"] = round(sum(costs), 6)
+    return summary
 
 
 async def _invoke_structured(llm: ChatGoogleGenerativeAI, schema, messages: list, label: str, usage: dict):
@@ -123,7 +162,8 @@ async def run_listening(audio: AudioSource, system_prompt: str, usage: dict) -> 
             {"type": "text", "text": f"Recording length: {_mmss(audio.duration_seconds)}. Produce the complete listening notes."},
         ]),
     ]
-    return await _invoke_structured(llm, ListeningNotes, messages, f"{audio.file_name} / listening", usage)
+    return await _invoke_structured(llm, ListeningNotes, messages, f"{audio.file_name} / listening",
+                                    _pass_usage(usage, "listening", config.LISTENING_MODEL))
 
 
 async def run_scoring(audio: AudioSource, notes: ListeningNotes, system_prompt: str, kb_message: str,
@@ -139,7 +179,8 @@ async def run_scoring(audio: AudioSource, notes: ListeningNotes, system_prompt: 
             )},
         ]),
     ]
-    return await _invoke_structured(llm, ScoringOutput, messages, f"{audio.file_name} / scoring", usage)
+    return await _invoke_structured(llm, ScoringOutput, messages, f"{audio.file_name} / scoring",
+                                    _pass_usage(usage, "scoring", config.SCORING_MODEL))
 
 
 # ---------------------------------------------------------------------------
@@ -329,10 +370,11 @@ def build_result(meta: CallMeta, audio: AudioSource, notes: ListeningNotes, scor
     )
 
 
-async def evaluate_call(audio: AudioSource, meta: CallMeta) -> EvaluationOutcome:
+async def evaluate_call(audio: AudioSource, meta: CallMeta, usage: Optional[dict] = None) -> EvaluationOutcome:
+    """usage: per-pass token counts are added to this dict, so the caller still has them if the call fails."""
     listening_prompt = build_listening_prompt()
     scoring_prompt = build_scoring_prompt()  # built once per call so the version matches what was sent
-    usage: dict[str, int] = {}
+    usage = {} if usage is None else usage
     notes = await run_listening(audio, listening_prompt, usage)
     kb_message, kb_sections, unknown = build_kb_message(notes.kb_sections)
     if unknown:
@@ -340,7 +382,7 @@ async def evaluate_call(audio: AudioSource, meta: CallMeta) -> EvaluationOutcome
     scoring = await run_scoring(audio, notes, scoring_prompt, kb_message, usage)
     return EvaluationOutcome(
         result=build_result(meta, audio, notes, scoring, kb_sections if kb_message else None),
-        usage=usage,
+        usage=summarize_usage(usage, audio.duration_seconds),
         prompt_version=prompt_version(listening_prompt, scoring_prompt),
         models={"listening": config.LISTENING_MODEL, "scoring": config.SCORING_MODEL},
     )

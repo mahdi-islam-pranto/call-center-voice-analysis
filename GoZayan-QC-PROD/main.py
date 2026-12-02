@@ -7,6 +7,8 @@ Run ONE process (background jobs and the SQLite database are local to it):
 Interactive docs: http://localhost:8000/docs   Integration guide: API.md
 """
 import asyncio
+import hashlib
+import hmac
 import os
 import re
 from contextlib import asynccontextmanager
@@ -14,7 +16,7 @@ from datetime import date
 from typing import Optional
 
 import httpx
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Security, UploadFile
+from fastapi import Cookie, Depends, FastAPI, File, Form, HTTPException, Query, Request, Security, UploadFile
 from fastapi.responses import FileResponse, Response
 from fastapi.security import APIKeyHeader
 from fastapi.staticfiles import StaticFiles
@@ -33,6 +35,7 @@ from schemas import Evaluation, HumanReviewIn
 async def lifespan(_: FastAPI):
     db.init_db()
     worker.resume_unfinished()
+    worker.prune_recordings()
     yield
 
 
@@ -72,9 +75,19 @@ app.mount("/static", StaticFiles(directory=config.BASE_DIR / "static"), name="st
 _api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
 
-def require_api_key(key: Optional[str] = Security(_api_key_header)) -> None:
-    if config.API_KEYS and key not in config.API_KEYS:
-        raise HTTPException(status_code=401, detail="Missing or invalid X-API-Key header.")
+# The web app does not ask users for a key: opening the page sets a signed session cookie that the
+# API accepts instead of X-API-Key. Other clients (wallboard, scripts) still send X-API-Key.
+_WEB_COOKIE = "qc_web_session"
+_WEB_TOKEN = hmac.new(",".join(sorted(config.API_KEYS)).encode(), b"gozayaan-qc-web-app", hashlib.sha256).hexdigest()
+
+
+def require_api_key(key: Optional[str] = Security(_api_key_header),
+                    web_session: Optional[str] = Cookie(None, alias=_WEB_COOKIE, include_in_schema=False)) -> None:
+    if not config.API_KEYS or key in config.API_KEYS:
+        return
+    if config.WEB_APP_OPEN and web_session and hmac.compare_digest(web_session, _WEB_TOKEN):
+        return
+    raise HTTPException(status_code=401, detail="Missing or invalid X-API-Key header.")
 
 
 auth = [Depends(require_api_key)]
@@ -107,9 +120,13 @@ def _get_or_404(eval_id: str) -> dict:
 
 
 @app.get("/", include_in_schema=False)
-async def frontend():
+async def frontend(request: Request):
     """QA evaluator web app: upload recordings, read the scored QC, download the Excel sheet."""
-    return FileResponse(config.BASE_DIR / "templates" / "index.html", headers={"Cache-Control": "no-cache"})
+    response = FileResponse(config.BASE_DIR / "templates" / "index.html", headers={"Cache-Control": "no-cache"})
+    if config.API_KEYS and config.WEB_APP_OPEN:
+        response.set_cookie(_WEB_COOKIE, _WEB_TOKEN, max_age=30 * 24 * 3600, httponly=True, samesite="strict",
+                            secure=request.url.scheme == "https")
+    return response
 
 
 @app.get("/health")
@@ -279,6 +296,7 @@ async def rerun_evaluation(eval_id: str, wait: bool = Query(False)):
     audio_path = db.get_audio_path(eval_id)
     if not audio_path or not os.path.exists(audio_path):
         raise HTTPException(status_code=409, detail="The recording file for this evaluation is no longer stored.")
+    os.utime(audio_path)  # counts as recent again, so the recording retention keeps it
     new_id = db.create_evaluation(old["recording_id"], old["agent_name"], old["agent_id"], old["call_date"], old["file_name"])
     db.update_evaluation(new_id, audio_path=audio_path)
     task = worker.submit(new_id)
@@ -331,6 +349,17 @@ async def calibration_report(
 ):
     """How closely the AI agrees with GoZayaan QA, per criterion, plus every disagreement."""
     return reports.calibration_report(prompt_version, include_reference_calls)
+
+
+@app.get("/qc/usage", dependencies=auth)
+async def usage_report(
+    date_from: Optional[str] = Query(None, description="Processed on or after, YYYY-MM-DD."),
+    date_to: Optional[str] = Query(None, description="Processed on or before, YYYY-MM-DD."),
+    group_by: str = Query("day", pattern="^(day|month)$"),
+):
+    """Gemini tokens and cost (USD) spent, per day or month, with totals and average per call.
+    Cost is only calculated when the QC_*_PRICE_* settings are filled in .env."""
+    return db.usage_summary(_check_date(date_from, "date_from"), _check_date(date_to, "date_to"), group_by)
 
 
 @app.get("/qc/export.xlsx", dependencies=auth)

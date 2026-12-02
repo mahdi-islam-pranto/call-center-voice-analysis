@@ -42,6 +42,7 @@ A missing or wrong key returns `401`. `GET /health` needs no key.
 | GET | `/qc/reports/agents` | Per-agent averages (for the wallboard) |
 | GET | `/qc/reports/calibration` | AI vs QA agreement (for the QA lead) |
 | GET | `/qc/export.xlsx` | QC sheet in GoZayaan's Excel layout |
+| GET | `/qc/usage` | Gemini tokens and cost spent, per day or month |
 
 ### POST /qc/evaluations
 
@@ -190,6 +191,15 @@ Query parameters: `date_from`, `date_to`, `agent`. It downloads an Excel file:
   Total Score, Remarks, Areas Of Improvements, Call Type), plus Needs Review and Call Summary.
 - **Evidence** has one row per call and criterion, with the reason and quotes.
 
+### GET /qc/usage
+
+Query parameters: `date_from`, `date_to` (processing date, YYYY-MM-DD), `group_by` (`day` or `month`).
+Returns `total` (evaluations, input/output/total tokens, `cost_usd`, average per completed call) and one row
+per period. Failed evaluations are included, because Gemini bills the requests made before the failure.
+Each evaluation's own `usage` field has the per-pass breakdown (listening / scoring: model, tokens,
+reasoning tokens, estimated audio tokens, cost). `cost_usd` is only calculated when the `QC_*_PRICE_*`
+settings are set; `unpriced_evaluations` counts the ones without a cost.
+
 ## Errors
 
 | Code | Meaning |
@@ -201,6 +211,8 @@ Query parameters: `date_from`, `date_to`, `agent`. It downloads an Excel file:
 
 ## Notes
 
+- Only the newest `QC_MAX_STORED_RECORDINGS` (default 20) recording files are kept on the server.
+  Older evaluations keep their scores and transcript, but their audio can no longer be played or re-run (404 / 409).
 - Use one evaluation per call. To score a call again, use `/rerun`. The old evaluation is kept.
 - Scores may change slightly when a call is re-run, and they improve as GoZayaan QA feedback is added.
   `prompt_version` on each evaluation shows which version of the rules produced it.

@@ -14,6 +14,7 @@ import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Optional
 
 import yaml
 from dotenv import load_dotenv
@@ -38,10 +39,33 @@ MAX_BATCH_FILES = int(os.environ.get("QC_MAX_BATCH_FILES", "50"))
 
 # Comma-separated keys the wallboard must send in the X-API-Key header. Empty = no auth (local dev only).
 API_KEYS = {k.strip() for k in os.environ.get("QC_API_KEYS", "").split(",") if k.strip()}
+# true = the web app at / works without a key (the server authenticates it with a cookie).
+# Anyone who can open the page can then use it, so restrict access to the server itself (VPN / firewall / proxy login).
+WEB_APP_OPEN = os.environ.get("QC_WEB_APP_OPEN", "true").strip().lower() in ("1", "true", "yes")
 
 DATA_DIR = Path(os.environ.get("QC_DATA_DIR", BASE_DIR / "data"))
 DB_PATH = DATA_DIR / "qc.db"
 RECORDINGS_DIR = DATA_DIR / "recordings"  # kept so a call can be re-scored after the rules improve
+# Only the newest N recordings are kept on disk (older ones are deleted; their evaluations stay in the DB,
+# but can no longer be played back or re-scored). Recordings still queued/processing are never deleted. 0 = keep all.
+MAX_STORED_RECORDINGS = int(os.environ.get("QC_MAX_STORED_RECORDINGS", "20"))
+
+
+def _price(name: str) -> Optional[float]:
+    value = os.environ.get(name, "").strip()
+    return float(value) if value else None
+
+
+# Gemini prices in USD per 1M tokens, per pass (copy them from Google's pricing page for the models above).
+# Blank = tokens are still saved, but no cost is calculated. AUDIO_INPUT blank = same as INPUT.
+# Gemini does not report audio tokens separately, so they are estimated at AUDIO_TOKENS_PER_SECOND.
+PRICES: dict[str, dict[str, Optional[float]]] = {
+    p: {"input": _price(f"QC_{p.upper()}_PRICE_INPUT"),
+        "audio_input": _price(f"QC_{p.upper()}_PRICE_AUDIO_INPUT"),
+        "output": _price(f"QC_{p.upper()}_PRICE_OUTPUT")}
+    for p in ("listening", "scoring")
+}
+AUDIO_TOKENS_PER_SECOND = 32
 KNOWLEDGE_DIR = Path(os.environ.get("QC_KNOWLEDGE_DIR", BASE_DIR / "knowledge"))
 RUBRIC_PATH = BASE_DIR / "rubric.yaml"
 REFERENCE_CALLS_PATH = KNOWLEDGE_DIR / "reference_calls.jsonl"
