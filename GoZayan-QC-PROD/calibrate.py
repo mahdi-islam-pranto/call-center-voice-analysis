@@ -38,7 +38,11 @@ RATING_WORDS = {"good": 1.0, "average": 0.5, "avg": 0.5, "bad": 0.0}
 
 
 def _norm(text) -> str:
-    return re.sub(r"[^a-z0-9]", "", str(text or "").split("\n")[0].lower())
+    """First line of a header, letters and digits only. A header broken over two lines ("Areas Of
+    \nImprovements") keeps both lines when the first one is too short to name the column."""
+    lines = [l for l in str(text or "").split("\n") if l.strip()] or [""]
+    first = re.sub(r"[^a-z0-9]", "", lines[0].lower())
+    return first + re.sub(r"[^a-z0-9]", "", lines[1].lower()) if first == "areasof" and len(lines) > 1 else first
 
 
 def _parse_score(value) -> Optional[float]:

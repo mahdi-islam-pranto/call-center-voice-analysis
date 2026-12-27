@@ -70,7 +70,8 @@ class VoiceDelivery(BaseModel):
     accent: str = Field(description="Standard Bangla or regional, consistent or not.")
     pronunciation_check: list[PronunciationCheck] = Field(
         default_factory=list,
-        description="8-15 key words the agent said: the salutation, the brand, airline / hotel / place names and the main travel terms.",
+        description="10-20 key words the agent said: the salutation, the brand, every airline / hotel / place name, "
+        "the main English travel terms, and EVERY word on the QA watch list that the agent said.",
     )
     filler_phrases: list[str] = Field(
         default_factory=list, description="Words or phrases the agent repeats as habit, with a rough count, e.g. 'চেক করছি (x5, while still talking)'."
@@ -91,6 +92,11 @@ class ListeningNotes(BaseModel):
         default_factory=list,
         description="IDs from the knowledge base table of contents (e.g. 'F.3', 'R.3') covering every product, policy "
         "or process discussed in the call - what the customer asked about AND what the agent explained. Usually 2-8.",
+    )
+    scenario_ids: list[str] = Field(
+        default_factory=list,
+        description="1-3 scenario IDs from the CE scenario guide list (e.g. 'SFS.2') that this call is an example of - "
+        "the customer's main request first. Empty only if no scenario fits.",
     )
     voice: VoiceDelivery
     resolution_status: Literal["resolved", "pending_third_party", "pending_internal_team", "partially_resolved", "unresolved", "no_request"]
@@ -122,8 +128,9 @@ class CriterionScoring(BaseModel):
         "really states it. Empty if no section covers the topic. Empty for the other criteria.",
     )
     faults: list[str] = Field(
-        description="Every fault found for this criterion, each with its timestamp, after checking every 'look for' item "
-        "and every calibration ruling for this criterion. Empty ONLY if there is genuinely nothing to coach."
+        description="Every fault or coaching point a strict GoZayaan QA would raise for this criterion, each with its "
+        "timestamp, after checking every 'look for' item, every calibration ruling and the scenario checklist for this "
+        "criterion. Empty ONLY if there is genuinely nothing to coach."
     )
     evidence: list[EvidenceQuote] = Field(
         description="1-3 verbatim transcript quotes the score is based on (the faults, or what the agent did well). "
@@ -139,7 +146,23 @@ class CriterionScoring(BaseModel):
     confidence: Literal["high", "medium", "low"]
 
 
+class ScenarioStep(BaseModel):
+    scenario_id: str = Field(description="The scenario the step belongs to, e.g. 'SFS.2'.")
+    step: str = Field(description="The 'How to handle' step, in short English (e.g. 'told the customer the refund reaches the original payment method in 3-5 working days').")
+    status: Literal["done", "partly", "missed", "wrong", "not_applicable"] = Field(
+        description="done = the agent did / said it; partly = incomplete or vague; missed = needed but not done; "
+        "wrong = the agent said or did something different from the step; not_applicable = the call did not need it."
+    )
+    t: Optional[str] = Field(default=None, description="MM:SS where the agent did it (or should have), if any.")
+    note: str = Field(description="What the agent actually said or did, briefly.")
+
+
 class ScoringOutput(BaseModel):
+    scenario_checklist: list[ScenarioStep] = Field(
+        default_factory=list,
+        description="Every 'How to handle' step of the matched scenario(s) (except the greeting / CES / closing steps), "
+        "checked against the call, in order. Empty only if no scenario was given.",
+    )
     criteria: list[CriterionScoring] = Field(description="Exactly one entry per criterion, in scorecard order.")
     call_type: str = Field(description="One of the GoZayaan call types listed in the instructions.")
     call_summary: str = Field(description="2-3 sentences: what the call was about and how the agent handled it.")

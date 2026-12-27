@@ -3,7 +3,9 @@ GoZayaan QC evaluation of one call.
 
   Pass 1 (audio)                                   -> ListeningNotes: transcript, events, claims, voice
   Pass 2 (audio + notes + policies + rulings + refs) -> ScoringOutput: rating + evidence + reason per criterion
-  Code                                             -> quote verification, consistency checks, total score
+         (QC_SCORING_AUDIO=false: notes + ... only, no audio)
+  Each pass runs on Gemini, OpenRouter or OpenAI (config.ModelSpec; QC_LISTENING_PROVIDER / QC_SCORING_PROVIDER).
+  Code                                             -> quote verification, fact rules, consistency checks, total score
 
 The model never adds up the score and never has the final word on a doubtful call:
 anything the code cannot verify sets needs_review with a reason.
@@ -16,13 +18,14 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from typing import Any, Optional
 
+from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 
 import config
 from audio import AudioSource
 import kb
-from prompts import build_kb_message, build_listening_prompt, build_scoring_prompt, prompt_version
+from prompts import build_kb_message, build_listening_prompt, build_scoring_prompt, kb_in_system_prompt, prompt_version
 from schemas import CriterionResult, KBSectionRef, ListeningNotes, QCResult, ScoringOutput, VerifiedKBQuote, VerifiedQuote
 
 logger = logging.getLogger("gozayaan_qc")
@@ -49,51 +52,87 @@ class EvaluationOutcome:
 # ---------------------------------------------------------------------------
 
 
-def _build_llm(model: str, thinking_level: str = "") -> ChatGoogleGenerativeAI:
-    api_key = os.environ.get("GOOGLE_API_KEY")
+_API_KEYS = {"gemini": "GOOGLE_API_KEY", "openai": "OPENAI_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
+
+
+def _build_llm(spec: config.ModelSpec) -> BaseChatModel:
+    key_name = _API_KEYS.get(spec.provider)
+    if key_name is None:
+        raise ValueError(f"Unknown model provider '{spec.provider}'.")
+    api_key = os.environ.get(key_name)
     if not api_key:
-        raise ValueError("GOOGLE_API_KEY is not set.")
-    kwargs: dict[str, Any] = {"model": model, "google_api_key": api_key}
-    if thinking_level:
-        kwargs["thinking_level"] = thinking_level
+        raise ValueError(f"{key_name} is not set (needed for {spec.label()}).")
+    kwargs: dict[str, Any] = {"model": spec.model}
     if config.TEMPERATURE:
         kwargs["temperature"] = float(config.TEMPERATURE)
-    return ChatGoogleGenerativeAI(**kwargs)
+    if spec.provider == "gemini":
+        if spec.thinking:
+            kwargs["thinking_level"] = spec.thinking
+        return ChatGoogleGenerativeAI(google_api_key=api_key, timeout=config.LLM_TIMEOUT, **kwargs)
+
+    from langchain_openai import ChatOpenAI  # OpenAI and OpenRouter (OpenAI-compatible API)
+    kwargs.update(api_key=api_key, use_responses_api=False, max_retries=3, timeout=config.LLM_TIMEOUT)
+    if spec.provider == "openai":
+        if spec.thinking:
+            kwargs["reasoning_effort"] = spec.thinking
+        if config.MAX_OUTPUT_TOKENS:
+            kwargs["max_tokens"] = config.MAX_OUTPUT_TOKENS
+    else:
+        # require_parameters: only route to hosts of the model that support structured output.
+        extra: dict[str, Any] = {"provider": {"require_parameters": True}}
+        if spec.thinking:
+            extra["reasoning"] = {"effort": spec.thinking}
+        if config.MAX_OUTPUT_TOKENS:
+            extra["max_tokens"] = config.MAX_OUTPUT_TOKENS  # OpenRouter's name for it (not max_completion_tokens)
+        kwargs.update(base_url=config.OPENROUTER_BASE_URL, extra_body=extra)
+    return ChatOpenAI(**kwargs)
 
 
 _TOKEN_KEYS = ("input_tokens", "output_tokens", "reasoning_tokens", "total_tokens")
 
 
 def _add_usage(bucket: dict, raw_message) -> None:
-    """Adds one Gemini request (including schema retries) to a pass's usage. output_tokens includes reasoning."""
+    """Adds one request (including schema retries) to a pass's usage. output_tokens includes reasoning.
+    Keys starting with _ are working values for summarize_usage and are not saved."""
     meta = getattr(raw_message, "usage_metadata", None) or {}
     bucket["requests"] = bucket.get("requests", 0) + 1
     for key in ("input_tokens", "output_tokens", "total_tokens"):
         bucket[key] = bucket.get(key, 0) + int(meta.get(key) or 0)
     reasoning = int((meta.get("output_token_details") or {}).get("reasoning") or 0)
     bucket["reasoning_tokens"] = bucket.get("reasoning_tokens", 0) + reasoning
+    # OpenAI / OpenRouter report audio tokens, and OpenRouter the cost it billed.
+    audio = int((meta.get("input_token_details") or {}).get("audio") or 0)
+    bucket["_reported_audio_tokens"] = bucket.get("_reported_audio_tokens", 0) + audio
+    cost = ((getattr(raw_message, "response_metadata", None) or {}).get("token_usage") or {}).get("cost")
+    if isinstance(cost, (int, float)):
+        bucket["_reported_cost"] = bucket.get("_reported_cost", 0.0) + float(cost)
 
 
-def _pass_usage(usage: dict, name: str, model: str) -> dict:
-    return usage.setdefault(name, {"model": model, "requests": 0, **{k: 0 for k in _TOKEN_KEYS}})
+def _pass_usage(usage: dict, name: str, spec: config.ModelSpec) -> dict:
+    return usage.setdefault(name, {"model": spec.model, "requests": 0, **{k: 0 for k in _TOKEN_KEYS},
+                                   "_audio_sent": spec.audio})
 
 
 def summarize_usage(passes: dict, audio_seconds: Optional[float]) -> dict:
     """
     Per-pass token counts -> what is saved with the evaluation: totals, per pass, and cost in USD
-    (null when the prices are not set in .env). Every request sends the whole recording, so audio
-    tokens = AUDIO_TOKENS_PER_SECOND x duration x requests (an estimate; Gemini reports one input total).
+    (null when the prices are not set in .env and the provider did not report a cost). Every request of an
+    audio pass sends the whole recording, so audio tokens = the count the provider reported, else
+    AUDIO_TOKENS_PER_SECOND x duration x requests (an estimate; Gemini reports one input total).
     """
     summary: dict[str, Any] = {k: 0 for k in _TOKEN_KEYS}
     summary.update(audio_input_tokens=0, requests=0, cost_usd=None, passes={})
     costs = []
     for name, b in passes.items():
         b = dict(b)
+        audio_sent, reported_audio = b.pop("_audio_sent", True), b.pop("_reported_audio_tokens", 0)
+        reported_cost = b.pop("_reported_cost", None)
         per_request = round(config.AUDIO_TOKENS_PER_SECOND * audio_seconds) if audio_seconds else 0
-        b["audio_input_tokens"] = min(b["input_tokens"], per_request * b["requests"])
+        estimate = reported_audio or per_request * b["requests"]
+        b["audio_input_tokens"] = min(b["input_tokens"], estimate) if audio_sent else 0
         price = config.PRICES.get(name) or {}
-        b["cost_usd"] = None
-        if price.get("input") is not None and price.get("output") is not None:
+        b["cost_usd"] = round(reported_cost, 6) if reported_cost is not None else None  # what OpenRouter billed
+        if b["cost_usd"] is None and price.get("input") is not None and price.get("output") is not None:
             audio_price = price["audio_input"] if price.get("audio_input") is not None else price["input"]
             b["cost_usd"] = round(((b["input_tokens"] - b["audio_input_tokens"]) * price["input"]
                                    + b["audio_input_tokens"] * audio_price
@@ -107,22 +146,68 @@ def summarize_usage(passes: dict, audio_seconds: Optional[float]) -> dict:
     return summary
 
 
-async def _invoke_structured(llm: ChatGoogleGenerativeAI, schema, messages: list, label: str, usage: dict):
+def _reply_errors() -> tuple:
+    """Exceptions that mean 'the reply was cut off / not valid JSON for the schema' - worth a retry."""
+    errors: tuple = (ValueError,)  # includes pydantic ValidationError and JSONDecodeError
+    try:
+        from openai import ContentFilterFinishReasonError, LengthFinishReasonError
+        errors += (LengthFinishReasonError, ContentFilterFinishReasonError)
+    except ImportError:
+        pass
+    return errors
+
+
+def _openai_response_format(schema) -> dict:
+    """The schema as an OpenAI strict JSON schema (also used for OpenRouter). Sent as a plain schema, so the
+    reply comes back as JSON and is validated here: a reply wrapped in a list is unwrapped, and failed
+    attempts still have their tokens counted."""
+    from openai.lib._pydantic import to_strict_json_schema
+    return {"name": schema.__name__, "schema": to_strict_json_schema(schema), "strict": True}
+
+
+async def _invoke_structured(llm: BaseChatModel, spec: config.ModelSpec, schema, messages: list, label: str,
+                             usage: dict):
     """Structured call, retried when the reply does not match the schema (429 / 503 are retried by the client)."""
-    structured = llm.with_structured_output(schema, include_raw=True)
+    gemini = spec.provider == "gemini"
+    if gemini:
+        structured = llm.with_structured_output(schema, include_raw=True)
+    else:
+        structured = llm.with_structured_output(_openai_response_format(schema), method="json_schema", include_raw=True)
     error = None
     for _ in range(config.LLM_RETRIES + 1):
-        result = await structured.ainvoke(messages)
+        try:
+            result = await structured.ainvoke(messages)
+        except _reply_errors() as e:
+            error = e
+            logger.warning("[%s] reply could not be read, retrying: %r", label, e)
+            continue
         _add_usage(usage, result["raw"])
-        if result["parsed"] is not None:
-            return result["parsed"]
+        parsed = result["parsed"]
+        if not gemini and parsed is not None:
+            if isinstance(parsed, list) and len(parsed) == 1:
+                parsed = parsed[0]
+            try:
+                parsed = schema.model_validate(parsed)
+            except ValueError as e:
+                parsed, result["parsing_error"] = None, e
+        if parsed is not None:
+            return parsed
         error = result.get("parsing_error")
         logger.warning("[%s] reply did not match the schema, retrying: %r", label, error)
-    raise ValueError(f"{label}: Gemini did not return a valid response ({error!r}).")
+    raise ValueError(f"{label}: {spec.label()} did not return a valid response ({error!r}).")
 
 
-def _audio_part(audio: AudioSource) -> dict:
-    return {"type": "media", "mime_type": audio.mime_type, "data": base64.standard_b64encode(audio.data).decode()}
+# input_audio formats of the OpenAI-compatible API
+_AUDIO_FORMATS = {"audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/wav": "wav", "audio/x-wav": "wav",
+                  "audio/mp4": "m4a", "audio/x-m4a": "m4a", "audio/ogg": "ogg"}
+
+
+def _audio_part(audio: AudioSource, provider: str = "gemini") -> dict:
+    data = base64.standard_b64encode(audio.data).decode()
+    if provider == "gemini":
+        return {"type": "media", "mime_type": audio.mime_type, "data": data}
+    fmt = _AUDIO_FORMATS.get(audio.mime_type, audio.mime_type.split("/")[-1])
+    return {"type": "input_audio", "input_audio": {"data": data, "format": fmt}}
 
 
 def _mmss(seconds: Optional[float]) -> str:
@@ -145,7 +230,8 @@ def _parse_ts(ts: str) -> Optional[int]:
 def short_error(e: Exception) -> str:
     text = str(e)
     message = re.search(r"'message': '(.*?)'", text)
-    return message.group(1).strip() if message else text[:300]
+    text = message.group(1).strip() if message else text[:300].strip()
+    return text or type(e).__name__  # e.g. a timeout carries no message
 
 
 # ---------------------------------------------------------------------------
@@ -153,34 +239,32 @@ def short_error(e: Exception) -> str:
 # ---------------------------------------------------------------------------
 
 
-async def run_listening(audio: AudioSource, system_prompt: str, usage: dict) -> ListeningNotes:
-    llm = _build_llm(config.LISTENING_MODEL, config.LISTENING_THINKING)
+async def run_listening(audio: AudioSource, system_prompt: str, usage: dict,
+                        spec: Optional[config.ModelSpec] = None) -> ListeningNotes:
+    spec = spec or config.LISTENING
     messages = [
         SystemMessage(content=system_prompt),
         HumanMessage(content=[
-            _audio_part(audio),
+            _audio_part(audio, spec.provider),
             {"type": "text", "text": f"Recording length: {_mmss(audio.duration_seconds)}. Produce the complete listening notes."},
         ]),
     ]
-    return await _invoke_structured(llm, ListeningNotes, messages, f"{audio.file_name} / listening",
-                                    _pass_usage(usage, "listening", config.LISTENING_MODEL))
+    return await _invoke_structured(_build_llm(spec), spec, ListeningNotes, messages, f"{audio.file_name} / listening",
+                                    _pass_usage(usage, "listening", spec))
 
 
 async def run_scoring(audio: AudioSource, notes: ListeningNotes, system_prompt: str, kb_message: str,
-                      usage: dict) -> ScoringOutput:
-    llm = _build_llm(config.SCORING_MODEL, config.SCORING_THINKING)
-    messages = [
-        SystemMessage(content=system_prompt),
-        HumanMessage(content=[
-            _audio_part(audio),
-            {"type": "text", "text": (
-                f"Recording length: {_mmss(audio.duration_seconds)}.\n\n{kb_message}"
-                f"LISTENING NOTES:\n{notes.model_dump_json()}\n\nScore this call."
-            )},
-        ]),
-    ]
-    return await _invoke_structured(llm, ScoringOutput, messages, f"{audio.file_name} / scoring",
-                                    _pass_usage(usage, "scoring", config.SCORING_MODEL))
+                      usage: dict, spec: Optional[config.ModelSpec] = None) -> ScoringOutput:
+    """spec.audio = False: the recording is not sent (the system prompt must be build_scoring_prompt(audio=False))."""
+    spec = spec or config.SCORING
+    text = {"type": "text", "text": (
+        f"Recording length: {_mmss(audio.duration_seconds)}.\n\n{kb_message}"
+        f"LISTENING NOTES:\n{notes.model_dump_json()}\n\nScore this call."
+    )}
+    content = [_audio_part(audio, spec.provider), text] if spec.audio else [text]
+    messages = [SystemMessage(content=system_prompt), HumanMessage(content=content)]
+    return await _invoke_structured(_build_llm(spec), spec, ScoringOutput, messages, f"{audio.file_name} / scoring",
+                                    _pass_usage(usage, "scoring", spec))
 
 
 # ---------------------------------------------------------------------------
@@ -244,6 +328,77 @@ def _consistency_checks(notes: ListeningNotes, ratings: dict[str, str]) -> list[
     return reasons
 
 
+def _mispronounced_words(notes: ListeningNotes) -> list[str]:
+    """Words the listening pass flagged, or whose said_as matches a watch-list 'wrong' pattern (rubric.yaml)."""
+    found: dict[str, str] = {}
+    for p in notes.voice.pronunciation_check:
+        said = (p.said_as or "").strip().lower()
+        watch = next((w for w in config.PRONUNCIATION_WATCH_LIST
+                      if _norm(w["word"]) and _norm(w["word"]) in _norm(p.word)), None)
+        matches_wrong = bool(watch and any(rx.search(said) for rx in watch["wrong"]))
+        if p.mispronounced or matches_wrong:
+            found.setdefault(_norm(p.word), f"'{p.word}' said as '{p.said_as}' at {p.t}")
+    return list(found.values())
+
+
+def _lower(result: CriterionResult, rating: str, why: str) -> bool:
+    """Lowers a criterion to `rating` if it is rated higher. Returns True if it changed."""
+    if config.SCORES[rating] >= result.score:
+        return False
+    result.reason = f"{result.reason} [Lowered from {result.rating} to {rating}: {why}]"
+    result.rating, result.score = rating, config.SCORES[rating]
+    return True
+
+
+def apply_fact_rules(notes: ListeningNotes, results: list[CriterionResult]) -> None:
+    """rubric.yaml fact_rules: ratings the facts the AI itself recorded do not allow."""
+    rules = config.FACT_RULES
+    by_key = {r.key: r for r in results}
+    if rules.get("good_requires_no_faults"):
+        for r in results:
+            if r.rating == "Good" and r.faults and r.key != config.QA_SATISFACTION_RULE.get("criterion"):
+                _lower(r, "Average", "the AI listed a fault for it - " + "; ".join(r.faults[:2]))
+                r.improvement = r.improvement or r.faults[0]
+    lang_rule, lang = rules.get("language_proficiency") or {}, by_key.get("language_proficiency")
+    if lang is not None and lang_rule.get("enabled"):
+        words = _mispronounced_words(notes)
+        energy = notes.voice.energy
+        rating, why = None, ""
+        if len(words) >= int(lang_rule.get("bad_if_mispronounced_at_least", 2)):
+            rating, why = "Bad", f"{len(words)} mispronounced words: " + ", ".join(words[:4])
+        elif energy == "lethargic" and lang_rule.get("lethargic_voice"):
+            rating, why = lang_rule["lethargic_voice"], "lethargic voice"
+        elif words:
+            rating, why = "Average", "mispronounced " + words[0]
+        elif energy == "low" and lang_rule.get("low_energy_voice"):
+            rating, why = lang_rule["low_energy_voice"], "low-energy voice"
+        if rating and _lower(lang, rating, why):
+            lang.improvement = lang.improvement or f"Correct this in the agent's speech: {why}."
+            lang.faults = lang.faults or [why]
+    ces_rule = rules.get("ces_required") or {}
+    target = by_key.get(ces_rule.get("criterion", "escalation"))
+    if target is not None and ces_rule.get("enabled") and ces_offered(notes) is False:
+        why = "the agent did not offer the CES transfer (IVR rating) at the end of the call"
+        if _lower(target, ces_rule.get("rating", "Bad"), why):
+            target.improvement = target.improvement or "Before closing, ask to transfer the call to the IVR for the CES rating."
+            target.faults = [*target.faults, why]
+
+
+def ces_offered(notes: ListeningNotes) -> Optional[bool]:
+    """Did the agent offer the CES transfer (the IVR rating) near the end of the call (rubric.yaml fact_rules.ces_required)?
+    None = cannot tell or the rule does not apply: recording cut off, call disconnected, outbound call (if inbound_only)."""
+    rule = config.FACT_RULES.get("ces_required") or {}
+    if not notes.recording_complete or any(e.type == "call_disconnected" for e in notes.events):
+        return None
+    if rule.get("inbound_only", True) and notes.call_direction != "inbound":
+        return None
+    agent_turns = [t.text for t in notes.transcript if t.speaker == "Agent"][-int(rule.get("last_agent_turns", 6)):]
+    if not agent_turns:
+        return None
+    patterns = [re.compile(p, re.IGNORECASE) for p in rule.get("offer_patterns") or []]
+    return any(p.search(text) for p in patterns for text in agent_turns)
+
+
 def _apply_qa_satisfaction_rule(results: list[CriterionResult]) -> None:
     """Sets QA Satisfaction from the other criteria (rubric.yaml: qa_satisfaction_rule)."""
     rule = config.QA_SATISFACTION_RULE
@@ -279,10 +434,13 @@ def _kb_quote_found(quote: str, section_text: str) -> bool:
 
 def build_result(meta: CallMeta, audio: AudioSource, notes: ListeningNotes, scoring: ScoringOutput,
                  kb_sections: Optional[list[kb.Section]] = None) -> QCResult:
-    """kb_sections: the knowledge base sections sent with the call ('sections' mode); None in 'full' mode."""
+    """kb_sections: the scenarios and knowledge base sections sent with the call (build_kb_message).
+    In 'full' mode the whole knowledge base was in the system prompt as well."""
     review: list[str] = []
-    all_kb = {s.id.lower(): s for s in kb.load()[0]}
-    sent_kb = {s.id.lower() for s in kb_sections} if kb_sections is not None else set(all_kb)
+    kb_sections = kb_sections or []
+    full_kb = kb_in_system_prompt()
+    all_kb = {s.id.lower(): s for s in kb.all_sections()}
+    sent_kb = {s.id.lower() for s in kb_sections} | ({s.id.lower() for s in kb.load()[0]} if full_kb else set())
     turns = [_norm(t.text) for t in notes.transcript]
     by_key = {c.criterion_key.strip().lower(): c for c in scoring.criteria}
 
@@ -307,7 +465,7 @@ def build_result(meta: CallMeta, audio: AudioSource, notes: ListeningNotes, scor
         unverified = [q for q in evidence if not q.verified]
         if unverified and len(unverified) == len(evidence) and ev.rating != "Good":
             review.append(f"{criterion.name}: rated {ev.rating}, but none of its quotes were found in the transcript.")
-        if ev.rating == "Good" and ev.faults:
+        if ev.rating == "Good" and ev.faults and not config.FACT_RULES.get("good_requires_no_faults"):
             review.append(f"{criterion.name}: rated Good although the AI listed fault(s): {'; '.join(ev.faults[:2])}")
         if ev.confidence == "low":
             review.append(f"{criterion.name}: AI confidence is low.")
@@ -331,6 +489,7 @@ def build_result(meta: CallMeta, audio: AudioSource, notes: ListeningNotes, scor
             improvement=ev.improvement if ev.rating != "Good" else None, confidence=ev.confidence,
         ))
 
+    apply_fact_rules(notes, results)
     _apply_qa_satisfaction_rule(results)
     review += _consistency_checks(notes, {r.key: r.rating for r in results})
     if notes.audio_quality == "poor":
@@ -341,11 +500,10 @@ def build_result(meta: CallMeta, audio: AudioSource, notes: ListeningNotes, scor
         review.append(f"AI note: {scoring.reviewer_note}")
 
     call_type = scoring.call_type if scoring.call_type in config.CALL_TYPES else "Other"
-    if kb_sections is None:  # full mode: list the sections the scores actually cited
+    kb_used = list(kb_sections)
+    if full_kb:  # full mode: also list the knowledge base sections the scores actually cited
         cited = dict.fromkeys(q.section_id.lower() for c in results for q in c.kb_evidence if q.verified)
-        kb_used = [all_kb[r] for r in cited]
-    else:
-        kb_used = kb_sections
+        kb_used += [all_kb[r] for r in cited if all_kb[r] not in kb_used]
 
     return QCResult(
         recording_id=meta.recording_id,
@@ -376,12 +534,12 @@ async def evaluate_call(audio: AudioSource, meta: CallMeta, usage: Optional[dict
     scoring_prompt = build_scoring_prompt()  # built once per call so the version matches what was sent
     usage = {} if usage is None else usage
     notes = await run_listening(audio, listening_prompt, usage)
-    kb_message, kb_sections, unknown = build_kb_message(notes.kb_sections)
+    kb_message, kb_sections, unknown = build_kb_message(notes.kb_sections, notes.scenario_ids)
     if unknown:
         logger.info("[%s] ignored unknown knowledge base ids: %s", audio.file_name, unknown)
     scoring = await run_scoring(audio, notes, scoring_prompt, kb_message, usage)
     return EvaluationOutcome(
-        result=build_result(meta, audio, notes, scoring, kb_sections if kb_message else None),
+        result=build_result(meta, audio, notes, scoring, kb_sections),
         usage=summarize_usage(usage, audio.duration_seconds),
         prompt_version=prompt_version(listening_prompt, scoring_prompt),
         models={"listening": config.LISTENING_MODEL, "scoring": config.SCORING_MODEL},

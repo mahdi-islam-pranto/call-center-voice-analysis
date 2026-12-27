@@ -9,3 +9,4 @@ mutagen
 openpyxl
 langchain-core
 langchain-google-genai
+langchain-openai

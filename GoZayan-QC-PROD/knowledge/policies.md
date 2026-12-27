@@ -27,14 +27,15 @@
 - When a customer requests cancellation / refund, GoZayaan's team shares a quotation by email that states the refundable amount.
 - If the quotation does NOT yet state the refundable amount: the agent must tell the customer that once the customer confirms, the team will cross-check the details with the airline and share the refundable (tax) amount in a quotation. The ticket is cancelled only after the customer gives final confirmation on that quotation.
 - The agent must NOT tell the customer that the refund will be initiated as soon as they reply, when the refund amount has not been shared yet.
-// - Refund timeline after initiation: <N> working days to the original payment method (agents say 3-5 working days - confirm)
+- Once GoZayaan has refunded (after the customer's "I Agree" and the cancellation confirmation email), the refund reaches the original payment method within 3-5 working days (CE Scenario Guide).
+- Biman Bangladesh Airlines: after a missed flight the airline suspends the booking for 2-3 working days; a cancel / reschedule request can be submitted to the airline only after the suspension is withdrawn.
+- PTR (online Change / Cancel Booking request) can be used once per booking: for one-way flights until the flight time, for round-trip / multi-city until the departure segment. Otherwise the agent creates a ticket for the support team.
 // - Date change / reissue charges: <airline penalty + fare difference + GoZayaan service charge>
 
 # Infants and children (flights)
 - Infants and children must be selected at booking; the fare breakdown shows the infant / child fare.
 - If an infant was not added at booking, the agent should search the same flight to see the current infant fare and give the customer an approximate amount, rather than only saying "it cannot be said in advance".
-// - Infant add process after booking (domestic / international): <add>
-// - Infant travel documents: <birth certificate / vaccination card / passport ...>
+- Infant add after booking: Bookings > Change Booking > write "Infant Add Request"; the team emails asking for documents (domestic: birth certificate / vaccination card; international: passport), then shares a quotation with the total extra amount; the customer replies "I Agree" with the payment method, pays and shares the screenshot; the team then emails the updated ticket.
 
 # Hotels and tour packages
 - Never state a hotel's price, availability or room type, or compare two hotels' prices, without checking it first.

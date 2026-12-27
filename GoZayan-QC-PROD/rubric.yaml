@@ -23,32 +23,205 @@ scores:
   Average: 0.5
   Bad: 0
 
-# QA Satisfaction is set in code from the other 9 criteria (GoZayaan QA applied exactly this on
-# every call in the first sample). Set enabled: false to let the AI judge it instead.
+# QA Satisfaction is set in code from the other 9 criteria. This is how GoZayaan QA scored it in the 2026 QC
+# sheet (about 11,700 calls): all Good -> Good 88%; exactly one Average, no Bad -> Average 72%; any Bad -> Bad 97%.
+# Set enabled: false to let the AI judge it instead.
 #   all other 9 Good                          -> Good
 #   other 9 total >= average_if_others_at_least -> Average
 #   otherwise                                  -> Bad
 qa_satisfaction_rule:
   enabled: true
   criterion: qa_satisfaction
-  average_if_others_at_least: 7.5
+  average_if_others_at_least: 8.5
 
-# GoZayaan call types, as written in the "Call Type" column of the QC sheet.
-# The AI picks one of these. Add the full list from the QA team here.
+# GoZayaan call types = the sub-categories of GoZayaan's "Restructured Category and Sub category" sheet,
+# written exactly as in that sheet (it is what the QC sheet's "Call Type" column uses). The AI picks one.
+# "Tour Outbound Call" is kept because GoZayaan QA uses it in the QC sheet.
 call_types:
-  - New Booking Enquiry
+  # Flight
+  - Flight Fare
+  - Flight Booking Process
+  - Before booking Baggge Details
+  - After Booking Baggage Details
+  - Beggage add request
+  - Student Baggage Query
+  - Student Baggage Add
+  - Group Fare
+  - Flight Deal Initiate
+  - Flight Assisted booking
+  - Flight Refund Update
+  - Flight Refund Proof
+  - Flight Refund Policy
+  - Flight Refund Delay
+  - Flight Name/Title Correcction
+  - Flight Ticket Resend
+  - Flight Invoice Resend
+  - Passport/Visa Queries
+  - Wheelchair Request
+  - Flight VIP Request
   - Child/Infant Add
-  - Date Change
+  - Seat Selection
+  - Meal Request
+  - Frequent Flyer Number
+  - Flight Booking Issue
+  - Flight Payment Issue
+  - After Flight Booking Issue
+  - "Booking Success,Ticket requested"
+  - "Ticketing Failed, Ticket requested"
+  - Flight Ticket Handover Delay
+  - "Airline's Reservation"
+  - Date Change Ticket
+  - Date Change PTR
+  - Date Change Policy
+  - Date Change Follow-Up
+  - Cancellation Ticket
+  - Cancelation PTR
+  - Cancelation Policy
   - Cancelation Follow-Up
-  - Refund Follow-Up
-  - Payment Issue
-  - Ticket/Voucher Not Received
+  - Flight Card Offer
+  - Flight MFS Offer
+  - GP Star Offer
+  - Flight EMI Query
+  - Flight EMI Delay
+  - Flight Corporate Package
+  - TripAdd
+  - PGW issue
+  - Transit Visa query
+  - Flight Pay In Cash
+  - AMEX Awarness
+  - Lost Baggae Protection
+  - Add-ons
+  - Flight Schedule update
+  - Terminal Number
+  - Boarding/ Immigration Process
+  - Travel Advisory
+  - Airline Format Ticket
+  - Split ticket
+  - Transit Hotel accommodation
+  - Connecting Flight missed
+  - Booking Process Survey
+  # Hotel
+  - Hotel Room Rate
+  - Hotel Booking Process
+  - Date chagne/Cancellation policy
+  - Hotel Date Change Request
+  - Hotel Date Change Complain
+  - Hotel Cancellation Request
+  - Hotel Cancellation Complain
+  - Hotel Refund Update
+  - Hotel Refund Delay
+  - Room Add/Upgradation Request
+  - Room Add/Upgradation Complain
+  - Airport Shuttle Service Request
+  - Airport Shuttle Service Complain
+  - Hotel Feedback/pending Call
+  - Hotel Voucher/Invoice Resend
+  - Hotel Booking Issue
+  - Hotel Payment Issue
+  - After Hotel Booking Room Unavailability
+  - After Booking Confirmation Query
   - After Booking Confirmation Complain
-  - Hotel Booking
+  - After Booking Room Quality Complain
+  - After Hotel booking Details Mismatch
+  - Before booking Details Mismatch
+  - Hotel Card Offer
+  - Hotel MFS Offer
+  - Hotel EMI
+  # Tour
   - Tour Details
+  - Tour Booking Process
+  - Tour Date Change Request
+  - Tour Cancellation Request
+  - Tour Refund Update
+  - Tour Refund Policy
+  - Tour Refund Delay
+  - Tour Voucher Resend
+  - Tour Payment Issue
+  - After Tour Booking Issue
+  - Tour Lead Request
+  - Tour Corporate Package
+  - Tour Card Offer
+  - Tour MFS Offer
+  - Tour EMI
+  # Visa
+  - Visa Process
+  # GoZayaan
+  - Office Address/Hour
+  - "T&C"
+  - Potential Partnership
+  - B2B
+  - Contact Number Change
+  - Feedback
+  - Coupon Redeem Issue
+  - Special Campaign
+  # Website / App
+  - Search Issue
+  - Login Problem
+  - Password Reset
+  # Other
   - Tour Outbound Call
-  - Visa Enquiry
   - Other
+
+# Rules applied in code after the AI has scored the call (pipeline.apply_fact_rules). They stop the
+# AI from rating Good when the facts it recorded itself say otherwise. The reason says when one applied.
+fact_rules:
+  # A criterion rated Good although the AI listed faults / coaching points for it becomes Average.
+  good_requires_no_faults: true
+  language_proficiency:
+    enabled: true
+    # Distinct mispronounced words (flagged by the listening pass, or matching a watch-list 'wrong' pattern):
+    # at least this many -> Bad; one -> at most Average.
+    bad_if_mispronounced_at_least: 2
+    lethargic_voice: Bad
+    low_energy_voice: Average
+
+# Words GoZayaan QA listens for (from the QC sheet remarks and the 2026 sheet's pronunciation notes, plus the brand name). The listening pass always reports how the
+# agent said each one it hears. Only the WORD is shown to the listening pass: showing the correct or wrong form makes it
+# write that form instead of what it heard. correct / heard_wrong are for the QA team's reference.
+# 'wrong' = regular expressions (lower case) for the listening pass's
+# phonetic spelling that count as mispronounced even when the AI did not flag the word.
+pronunciation_watch_list:
+  - word: Assalamu Alaikum
+    correct: as-sa-laa-mu a-lai-kum (every syllable clear, not swallowed)
+  - word: GoZayaan
+    correct: go-za-yaan
+  - word: Air Astra
+    correct: air as-tra
+    heard_wrong: [eer astra, ear astra, er astra]
+    wrong: ['^\s*(e+|ea|i+)r?[\s-]*a?s-?tra']
+  - word: package
+    correct: pya-kej / pyak-ij
+    heard_wrong: [pakej, pekej]
+    wrong: ['^\s*p[ae]-?k[ae]j']
+  - word: transfer
+    correct: trans-far
+  # Flagged most often in the 2026 QC sheet notes ("Pronunciation: ..."), most frequent first.
+  - word: zero
+  - word: purchase
+  - word: search
+  - word: merchant
+  - word: beach
+  - word: March
+  - word: office
+  - word: process
+  - word: voucher
+  - word: starting
+  - word: preference
+  - word: student
+  - word: after
+  - word: over
+  - word: screenshot
+  - word: against
+  - word: visa
+  - word: charges
+  - word: available
+  - word: problem
+  - word: airlines
+  - word: suspension
+  - word: designation
+  - word: specific
+  - word: Sylhet
+  - word: Bangla numbers (ছয়, ছাব্বিশ, পঁয়ত্রিশ ...)
 
 criteria:
   - key: greeting
@@ -56,13 +229,13 @@ criteria:
     question: Did the agent greet the customer using the company's standard greeting?
     look_for:
       - Opening salutation, own name and GoZayaan, offer of help (see the standard script in the knowledge base)
-      - Before ending, asked whether the customer needs any further help
+      - Before ending, asked whether the customer needs any further help ("Further greetings" in the scenario guide)
       - Standard closing with own name and GoZayaan; did not cut the customer off
-    good: An opening with salutation and GoZayaan, and a polite closing. Small omissions (own name not said, no further-help question) are still Good.
-    average: Opening or closing clearly rushed or missing most of the standard script.
+    good: An opening with a clear salutation and GoZayaan, and a polite closing. Small omissions (own name not said, no further-help question) are still Good.
+    average: Greeting late, or the opening / closing clearly rushed or missing most of the standard script.
     bad: Opening or closing missing altogether, or the agent ended the call abruptly.
     notes:
-      - How the words are pronounced is judged under Language Proficiency, not here.
+      - How words are pronounced is judged under Language Proficiency - except the salutation: a swallowed or mispronounced salam is a Greeting fault too (GoZayaan QA marks both).
       - If the recording clearly starts mid-call or is cut by the system, judge only what exists and say so.
 
   - key: active_listening
@@ -73,7 +246,6 @@ criteria:
       - Did NOT ask again for something the customer had already said clearly
       - Asked relevant clarifying questions (booking ID, dates, passengers, what exactly went wrong)
       - Every customer question or concern was addressed
-      - 
     good: Understood the need first time, no repeated questions, every concern addressed.
     average: One lapse - one interruption, one avoidable clarification, or one concern only partly addressed.
     bad: Asked again for information the customer had already clearly given, misunderstood the need, or ignored a customer concern.
@@ -85,6 +257,7 @@ criteria:
       - Every fact about fares, fees, service charges, refund / date change / cancellation rules, packages, hotels, EMI, documents and processes matches the GoZayaan knowledge base
       - Checked the system before stating facts - did not guess or state assumptions as facts
       - Used available tools to give the customer the information they asked for (e.g. searched a fare to give an estimate)
+      - Gave the information the matched scenario's "How to handle" says to give (fares, discounts, documents, timelines, charges)
       - Knew and gave the information the knowledge base provides for the customer's question
       - Answered routine questions confidently
     good: Accurate and confident; facts checked before stating them; the customer got the information they asked for.
@@ -95,7 +268,8 @@ criteria:
     name: Solution Explanation
     question: Did the agent clearly explain the solution to the customer?
     look_for:
-      - Explained the solution / next steps clearly and in the order of the process in the GoZayaan knowledge base
+      - Explained the solution / next steps clearly and in the order of the process in the matched scenario's "How to handle" and the GoZayaan knowledge base
+      - Told the customer what they must do themselves (e.g. where to click on the website / app, reply "I Agree" to the quotation email, share documents)
       - Gave the specifics - amounts, timelines, what the customer must do
       - Set correct expectations - no promise the process does not support
     good: The customer clearly knows what will happen, when, how much, and what to do - and it matches the GoZayaan process.
@@ -150,6 +324,7 @@ criteria:
     question: Did the agent resolve the customer's issue during the first interaction?
     look_for:
       - The customer's need was resolved, or everything on GoZayaan's side was done on this call
+      - The handling steps of the matched scenario that the agent could do on this call were done (e.g. checked the latest update on Freshdesk / the admin panel, created the ticket, tagged the team)
       - The customer will not need to call again because of something the agent missed or got wrong
     good: Resolved, or fully actioned with only third-party processing left and clearly explained.
     average: Partly resolved - something the agent could have given (an estimate, a check, a detail) was left open, or the outcome is still pending.
@@ -159,10 +334,10 @@ criteria:
     name: Escalation
     question: Did the agent follow proper procedures for escalating the issue if needed?
     look_for:
-      - Recognised when the issue needed escalation / the internal team (refund amount missing, hotel / airline problem, complaint)
+      - Recognised when the issue needed escalation / the internal team (refund amount missing, hotel / airline problem, complaint), as the matched scenario says (ticket to the Support / Fulfillment team, thread to Finance)
       - Told the customer what is being escalated, to whom, and when they will hear back
       - Did not escalate something they should handle themselves
-    good: Escalation was not needed, OR it was needed and handled by the procedure.
+    good: Escalation was not needed, OR it was needed and handled by the procedure. (GoZayaan QA rates this Good on most calls; case-handling gaps belong to the other criteria.)
     average: Escalated, or should have checked with / escalated to the team, but the handling or explanation was incomplete.
     bad: A needed escalation was not done, or a supervisor request was refused.
     notes:

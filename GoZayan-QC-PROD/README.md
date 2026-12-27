@@ -8,10 +8,11 @@ the frontend; give them [API.md](API.md).
 ## How a call is scored
 
 ```
-recording ─► Pass 1, listening (Gemini, audio)
+recording ─► Pass 1, listening (audio model: Gemini, or Qwen omni via OpenRouter)
                timestamped transcript · holds · info asked twice · claims made without checking
                · voice energy · how key words were pronounced · filler phrases
-          ─► Pass 2, scoring (Gemini, audio + pass-1 notes + knowledge/)
+          ─► Pass 2, scoring (pass-1 notes + knowledge/, + audio unless QC_SCORING_AUDIO=false;
+               Gemini, OpenRouter, or OpenAI text-only)
                per criterion: faults found → evidence quotes → reason → rating → improvement
           ─► Code (no AI)
                quotes checked against the transcript · QA Satisfaction rule · total score
@@ -22,8 +23,9 @@ recording ─► Pass 1, listening (Gemini, audio)
 
 | File | What it is | Who edits it |
 |---|---|---|
-| `rubric.yaml` | The 10 criteria, what Good/Average/Bad mean, call types, the QA Satisfaction rule | You, when QA changes a definition |
+| `rubric.yaml` | The 10 criteria, what Good/Average/Bad mean, call types (GoZayaan's restructured sub-categories), the QA Satisfaction rule, the fact rules applied in code after scoring, and the pronunciation watch list | You, when QA changes a definition |
 | `knowledge/knowledge_base.md` | GoZayaan's agent knowledge base (~43k tokens). Used for Product/Service Knowledge and Solution Explanation; see "Knowledge base" below | GoZayaan, when policies change |
+| `knowledge/scenario_guide.md` | GoZayaan's CE Scenario Library & Handling Guide: 142 call scenarios with the handling steps GoZayaan expects. The listening pass picks the 1-3 scenarios a call matches; the scoring pass checks the agent's handling step by step against them. Made by `python import_scenarios.py "<guide>.docx"` - re-run when GoZayaan updates the guide, do not edit by hand | GoZayaan, via the import script |
 | `knowledge/policies.md` | Short extra rules not in the knowledge base (greeting script, QA-specific processes). Sent with every call | You |
 | `kb.py` | Splits the knowledge base into sections, builds the table of contents, selects sections | Rarely |
 | `knowledge/calibration_rulings.md` | How GoZayaan QA applies the scorecard ("in situation X, criterion Y is Average") | You, after each calibration |
@@ -34,6 +36,7 @@ recording ─► Pass 1, listening (Gemini, audio)
 | `db.py` | SQLite storage (`data/qc.db`) and stored recordings (`data/recordings/`) | |
 | `reports.py` | Calibration report, agent report, Excel export | |
 | `calibrate.py` | Command-line tool: import a human QC sheet, run the AI on those calls, compare | |
+| `compare_models.py` | Command-line tool: score the human-QC'd calls with several model setups, compare accuracy and cost (nothing saved to the DB) | |
 
 ## Run
 
@@ -113,6 +116,26 @@ Average input tokens per call on the 6 sample calls (about 5 minutes each), outp
 Both knowledge base modes agreed with the human QA about equally well on the 6 calls. Gemini's
 automatic discount for repeated prompt text did not apply in testing, so do not count on it.
 Change models in `.env`; the `prompt_version` changes too, so the effect shows in the calibration report.
+
+### Providers and text-only scoring
+
+Each pass can run on a different provider (`QC_LISTENING_PROVIDER`, `QC_SCORING_PROVIDER`):
+`gemini` (GOOGLE_API_KEY), `openrouter` (OPENROUTER_API_KEY, e.g. `qwen/qwen3.8-omni-flash`, which takes
+audio) or `openai` (OPENAI_API_KEY, e.g. `gpt-6-luna`, text only). `QC_SCORING_AUDIO=false` scores from the
+listening notes only: the recording is sent once instead of twice, and a text model can score. Tone,
+energy and pronunciation then come only from the listening pass. The API output is the same either way.
+
+To compare setups on the human-scored calls before switching:
+
+```bash
+python compare_models.py --sheet "useful-docs/gozayan sample qc.xlsx" --audio-dir useful-docs \
+    --scorer gemini:gemini-3.5-flash:audio:medium --scorer openai:gpt-6-luna:text:medium \
+    --scorer openrouter:qwen/qwen3.8-omni-flash:audio
+```
+
+It listens once per call and gives every scorer the same notes, then writes `report.md` (error, bias,
+agreement per criterion, cost per call) to `data/model_comparison/`. `--notes-from <earlier folder>`
+reuses earlier notes, `--listener` compares listening models, `--repeats N` averages out run-to-run noise.
 
 ## Results so far (6 calls, QC sheet of 1 Nov 2025)
 

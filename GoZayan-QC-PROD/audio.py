@@ -57,6 +57,9 @@ def measure_duration(data: bytes) -> Optional[float]:
         return None
     try:
         audio = mutagen.File(io.BytesIO(data))
+        if audio is None:  # an MP3 without an ID3 tag is not recognised from bytes alone (no file name to go by)
+            from mutagen.mp3 import MP3
+            audio = MP3(io.BytesIO(data))
         return round(audio.info.length, 1) if audio is not None and audio.info else None
     except Exception:
         return None

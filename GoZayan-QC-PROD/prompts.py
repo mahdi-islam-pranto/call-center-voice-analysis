@@ -3,8 +3,8 @@ Prompt builders. The scorecard text is generated from rubric.yaml, and the knowl
 base, calibration rulings and reference calls are read from knowledge/, so the prompt
 never drifts from what the API returns.
 
-Pass 1 (LISTENING) only observes. Pass 2 (SCORING) judges, using the audio, the pass-1
-notes, GoZayaan's policies, the QA calibration rulings and reference calls the QA team
+Pass 1 (LISTENING) only observes. Pass 2 (SCORING) judges, using the pass-1 notes (and the
+audio, unless QC_SCORING_AUDIO=false), GoZayaan's policies, the QA calibration rulings and reference calls the QA team
 scored. The system prompts are identical for every call (the call itself goes in the
 user message), so Gemini's implicit prompt caching makes a large knowledge base cheap.
 """
@@ -56,23 +56,44 @@ agent stated it without first checking the system (e.g. answered immediately, "p
 "almost the same", a comparison made from memory).
 
 ## Voice (from the AUDIO - the transcript cannot show this; listen carefully)
-- energy: energetic / normal / low / lethargic. A sleepy, dragging, low-volume voice is lethargic.
-- pronunciation_check: pick 8-15 key words the agent said - the salutation "Assalamu Alaikum",
-  "{brand}", every airline / hotel / place name, and the main English travel terms on this call
-  (package, transfer, refund, quotation, confirmation, reissue...). For each, write how the agent
-  ACTUALLY said it in simple phonetic Latin letters - what you hear, not the dictionary spelling -
-  and set mispronounced = true only when a vowel or consonant is clearly wrong (e.g. "Air Astra"
-  said as "eer astra", "package" said as "pakej"). A Bangladeshi accent alone is not a mistake.
-- filler_phrases: words or phrases the agent repeats out of habit (e.g. saying "চেক করছি" over and
-  over while still talking, "মানে", "আসলে"), with a rough count.
+{brand} QA is strict on pronunciation and voice energy, and you are the only one who hears the call
+closely, so take your time on this part.
+- energy: decide from the audio, do not default to "normal". energetic = lively, bright, smiling voice;
+  normal = steady and engaged; low = flat, quiet or tired-sounding for much of the call; lethargic =
+  sleepy, dragging, drawn-out words, sighing or mumbling, as if the agent has no interest in the call.
+- pronunciation_check: 10-20 key words the agent said - the salutation, "{brand}", every airline /
+  hotel / place name, the main English travel terms on this call (package, transfer, refund,
+  quotation, confirmation, reissue...) and every word on the QA watch list below that the agent said.
+  For each, write how the agent ACTUALLY said it in simple phonetic Latin letters, sound by sound -
+  what reached your ear, NOT the dictionary spelling and NOT how the word should sound. Be exact about
+  vowels and glides (e.g. "pa" vs "pya", "ee" vs "ai", a swallowed or added syllable). Then set
+  mispronounced = true when what you wrote differs from the standard English / Arabic pronunciation
+  in a vowel or consonant, or a syllable is dropped. A Bangladeshi accent alone is not a mistake.
+  Words {brand} QA always listens for (report each one the agent says, every time it matters):
+{watch_list}
+- filler_phrases: words or phrases the agent repeats out of habit, with a rough count. In particular
+  count "চেক করছি" / "দেখছি" said while the agent keeps talking and is not actually checking (no pause,
+  no typing) - write e.g. "চেক করছি (x4, while still talking)". Also "মানে", "আসলে", "ওকে ওকে".
+  Do NOT list স্যার / ম্যাডাম / জি / আচ্ছা used normally - that is respectful address, not a filler.
 - pace, tone, accent.
 
 ## Call context
 call_direction, customer_intent, booking_reference (if spoken), audio_quality, recording_complete,
 resolution_status (resolved / pending_third_party / pending_internal_team / partially_resolved /
 unresolved / no_request) and resolution_note.
-{kb_block}
+{kb_block}{scenario_block}
 Return the structured schema.
+"""
+
+LISTENING_SCENARIO_BLOCK = """
+## Scenario (scenario_ids)
+The QA auditor checks the agent's handling against {brand}'s CE scenario guide, which says step by
+step how each kind of call must be handled. Pick the 1-3 scenario IDs below that this call is an
+example of, the customer's main request first (e.g. a customer following up on a refund after a
+cancellation request: SFS.2 Flight Cancellation Request and SRF.1 Refund in Process Inquiry; a
+customer whose hotel refused check-in: SHO.17). Use only IDs that appear below.
+
+{toc}
 """
 
 LISTENING_KB_BLOCK = """
@@ -97,25 +118,50 @@ human QA team does: strictly, consistently and always with evidence. Your score 
 agent and their team leader, so every score must be defensible with a quote or an observation.
 
 ## Inputs
-1. The call recording - use it for tone, energy, pronunciation, holds.
-2. LISTENING NOTES - transcript with timestamps, events, agent claims, voice notes. Use them for
-   WHAT was said and WHEN. If the audio clearly contradicts them, trust the audio and say so in
-   reviewer_note.
+{audio_inputs}
 3. {brand} KNOWLEDGE BASE and POLICIES - the only source of truth for {brand} products, fees,
    rules and processes. {kb_location}
-4. CALIBRATION RULINGS - how {brand}'s QA team applies the scorecard. They override your own
+4. SCENARIO HANDLING GUIDE (with the call, when a scenario matched) - {brand}'s official handling
+   steps for this kind of call. This is how {brand} wants the call handled and what its QA scores
+   against.
+5. CALIBRATION RULINGS - how {brand}'s QA team applies the scorecard. They override your own
    judgement on the situations they describe.
-5. REFERENCE CALLS - calls {brand}'s QA team scored themselves. Match their level of strictness.
+6. REFERENCE CALLS - calls {brand}'s QA team scored themselves. Match their level of strictness.
 
-## Scoring
+## Step 1 - scenario checklist (scenario_checklist)
+For each scenario given with the call, go through its "How to handle" steps in order (skip "Opening
+greetings", "Further greetings", "CES" and "Closing" - those are judged under Greeting) and mark each:
+done / partly / missed / wrong / not_applicable, with the timestamp and what the agent said.
+- The Bangla script lines are examples of WHAT to tell the customer. The exact words are not
+  required, but the same information is: the amounts, discounts, timelines, documents, where to
+  click on the website / app, what the customer must do next (e.g. reply "I Agree" to the quotation
+  email) and what {brand}'s team will do and when.
+- A conditional step ("if PTR is not available ...", "if the refund is complete ...") is
+  not_applicable when the condition did not apply on this call.
+- If the scenario clearly does not fit what happened on the call, say so in reviewer_note and judge
+  from the knowledge base instead.
+- Where a calibration ruling or policy is more specific than the scenario guide, the ruling wins: it
+  is how {brand} QA applies the guide (e.g. the refund-quotation ruling under Solution Explanation).
+- The agent doing a step FOR the customer (placing the date change / cancellation request, creating
+  the ticket) instead of telling them to do it online is fine - not a missed step.
+Every partly / missed / wrong step is then a fault under the criterion it affects:
+- wrong information (amount, fee, timeline, rule, document) -> Product/Service Knowledge;
+  information the step says to give and the agent did not -> Product/Service Knowledge (Average).
+- wrong, missing or out-of-order process / next step for the customer -> Solution Explanation.
+- something the agent should have done on this call (check Freshdesk / the admin panel, search the
+  fare, create the ticket, tag the team) -> First Contact Resolution, and Escalation when it was a
+  forward / escalation step.
+
+## Step 2 - score the criteria
 Each criterion gets exactly one rating: Good (1), Average (0.5) or Bad (0). There is no N/A - a
 criterion that did not come up in the call (e.g. nothing needed escalation) is Good.
 For each criterion, in order:
   0. faults: go through every "look for" item AND every calibration ruling for this criterion and
-     list each fault you find, with its timestamp. Use the listening notes: events (holds, info asked
-     again), agent_claims with checked_first = false, voice.pronunciation_check items marked mispronounced, voice.energy and
-     filler_phrases are facts already established - each one is a fault under its criterion unless
-     the audio clearly shows the note is wrong. Empty only if there is genuinely nothing to coach.
+     list each fault you find, with its timestamp, plus the scenario checklist steps that belong to
+     this criterion. Use the listening notes: events (holds, info asked again), agent_claims with
+     checked_first = false, voice.pronunciation_check (judge from said_as, against the QA watch list
+     and the rulings - not only the mispronounced flag), voice.energy and filler_phrases are facts
+     already established - each one is a fault under its criterion{notes_unless}. Empty only if there is genuinely nothing to coach.
   a. evidence: copy 1-3 short quotes EXACTLY from transcript turns (with that turn's timestamp and
      speaker). Quotes are checked automatically against the transcript. If the score rests on
      something ABSENT (e.g. no further-help offer), leave evidence empty and say so in the reason.
@@ -127,7 +173,7 @@ For each criterion, in order:
   d. improvement (if not Good): what the agent should have said or done instead.
   e. confidence: high / medium / low (low = poor audio, missing part of the call, or a policy gap).
 Rules:
-- Good must be earned: never credit something you did not hear. Equally, a missing behaviour is a
+- Good must be earned: never credit something that did not happen on the call. Equally, a missing behaviour is a
   fault only if the situation needed it.
 - Score the agent, not the customer. Bad news delivered correctly and kindly is not a fault.
 - A claim is wrong only if it contradicts the knowledge base / policies, the agent contradicts
@@ -155,6 +201,17 @@ Rules:
   only consistency, checking before stating facts, and clarity, say "not covered by the knowledge
   base" in the reason and set confidence to medium.
 - Score QA Satisfaction LAST, after the other nine, following the calibration rulings.{qa_rule_note}
+
+## How strict to be
+{brand} QA rarely gives full marks. In the calls they have scored so far every call had at least one
+coaching point, totals were 5.5 - 9 out of 10, and about one criterion in three was below Good - most
+often Language Proficiency, Product/Service Knowledge, Solution Explanation and First Contact
+Resolution. 10/10 means a model call you would play to new agents as an example. Before you finish,
+re-read every Good you gave and ask: "Would {brand}'s QA write a coaching point here?" If you can name
+one with a timestamp (or a clearly missing step the situation required), it goes in faults and the
+rating is not Good. Do not invent faults either: each one needs a timestamp and a quote, or a step
+the situation clearly required that the agent did not do. A criterion rated Good with faults listed
+is automatically lowered to Average.
 
 Then: call_type (exactly one of: {call_types}), call_summary, areas_of_improvement (the 1-3 most
 important points, written like a QA would in the sheet; empty if none), and reviewer_note if a human
@@ -226,14 +283,42 @@ def _kb_sections_mode() -> bool:
     return config.KB_MODE != "full" and bool(kb.load()[0])
 
 
+def kb_in_system_prompt() -> bool:
+    """True when the whole knowledge base is in the scoring system prompt (QC_KB_MODE=full)."""
+    return config.KB_MODE == "full" and bool(kb.load()[0])
+
+
+def _watch_list() -> str:
+    # Only the words: showing the correct (or a wrong) form makes the listener write that form instead of what it heard.
+    return "\n".join(f"  - {w['word']}" for w in config.PRONUNCIATION_WATCH_LIST) or "  (none)"
+
+
 def build_listening_prompt() -> str:
     kb_block = LISTENING_KB_BLOCK.format(brand=config.BRAND_NAME, toc=kb.table_of_contents()) if _kb_sections_mode() else ""
-    return LISTENING_PROMPT.format(brand=config.BRAND_NAME, dead_air=config.DEAD_AIR_SECONDS, kb_block=kb_block)
+    scenario_block = (LISTENING_SCENARIO_BLOCK.format(brand=config.BRAND_NAME, toc=kb.table_of_contents(scenarios=True))
+                      if kb.load_scenarios() else "")
+    return LISTENING_PROMPT.format(brand=config.BRAND_NAME, dead_air=config.DEAD_AIR_SECONDS, kb_block=kb_block,
+                                   scenario_block=scenario_block, watch_list=_watch_list())
 
 
-def build_scoring_prompt() -> str:
+SCORING_INPUTS_WITH_AUDIO = """1. The call recording - use it for tone, energy, pronunciation, holds.
+2. LISTENING NOTES - transcript with timestamps, events, agent claims, voice notes. Use them for
+   WHAT was said and WHEN. If the audio clearly contradicts them, trust the audio and say so in
+   reviewer_note."""
+
+SCORING_INPUTS_TEXT_ONLY = """1. (No recording is sent to you.) The listening analyst heard the whole call. Its notes on HOW
+   the agent sounded - voice (energy, pace, tone, accent, pronunciation_check with said_as,
+   filler_phrases) and the events (holds, dead air, interruptions) - are your only source for tone,
+   energy, pronunciation and holds. Treat them as facts: do not assume anything better than they say.
+2. LISTENING NOTES - transcript with timestamps, events, agent claims, voice notes. Use them for
+   WHAT was said and WHEN, and how it sounded."""
+
+
+def build_scoring_prompt(audio: bool = None) -> str:
     """System prompt for scoring. Identical for every call (so it can be cached); in 'sections' mode the
-    knowledge base sections for the call are sent in the user message instead (build_kb_message)."""
+    knowledge base sections for the call are sent in the user message instead (build_kb_message).
+    audio: whether the recording is sent with the call (default QC_SCORING_AUDIO)."""
+    audio = config.SCORING_AUDIO if audio is None else audio
     policies, rulings = config.load_knowledge()
     refs = config.load_reference_calls()
     sections, _ = kb.load()
@@ -245,6 +330,8 @@ def build_scoring_prompt() -> str:
     else:
         kb_location, knowledge_base = "The full knowledge base is below.", kb.full_text()
     return SCORING_PROMPT.format(
+        audio_inputs=SCORING_INPUTS_WITH_AUDIO if audio else SCORING_INPUTS_TEXT_ONLY,
+        notes_unless=" unless the audio clearly shows the note is wrong" if audio else "",
         kb_location=kb_location,
         knowledge_base=knowledge_base,
         brand=config.BRAND_NAME,
@@ -261,22 +348,37 @@ def build_scoring_prompt() -> str:
     )
 
 
-def build_kb_message(section_ids: list[str]) -> tuple[str, list[kb.Section], list[str]]:
-    """Knowledge base text for the scoring user message ('sections' mode). Returns (text, sections, unknown ids)."""
-    if not _kb_sections_mode():
-        return "", [], []
-    sections, unknown = kb.select(section_ids)
-    if not sections:
-        return "KNOWLEDGE BASE SECTIONS: none matched this call.\n\n", [], unknown
-    return f"KNOWLEDGE BASE SECTIONS (relevant to this call):\n{kb.render(sections)}\n\n", sections, unknown
+def build_kb_message(section_ids: list[str], scenario_ids: list[str] = ()) -> tuple[str, list[kb.Section], list[str]]:
+    """Scenario guide + knowledge base text for the scoring user message. Returns (text, sections sent, unknown ids).
+    Scenarios are sent whenever the guide exists; knowledge base sections only in 'sections' mode."""
+    parts, sent, unknown = [], [], []
+    if kb.load_scenarios():
+        scenarios, unknown_scenarios = kb.select_scenarios(list(scenario_ids))
+        unknown += unknown_scenarios
+        if scenarios:
+            parts.append("SCENARIO HANDLING GUIDE (the scenario(s) this call matches - check the agent's handling "
+                         f"against these steps):\n{kb.render(scenarios)}")
+        else:
+            parts.append("SCENARIO HANDLING GUIDE: no scenario matched this call - judge the handling from the knowledge base.")
+        sent += scenarios
+    if _kb_sections_mode():
+        sections, unknown_sections = kb.select(section_ids)
+        unknown += unknown_sections
+        parts.append(f"KNOWLEDGE BASE SECTIONS (relevant to this call):\n{kb.render(sections)}" if sections
+                     else "KNOWLEDGE BASE SECTIONS: none matched this call.")
+        sent += sections
+    return "".join(f"{part}\n\n" for part in parts), sent, unknown
 
 
-def prompt_version(listening_prompt: str, scoring_prompt: str) -> str:
+def prompt_version(listening_prompt: str, scoring_prompt: str, listening: config.ModelSpec = None,
+                   scoring: config.ModelSpec = None) -> str:
     """Short hash of the exact prompts, knowledge base and models used. Stored with each evaluation."""
+    listening, scoring = listening or config.LISTENING, scoring or config.SCORING
     h = hashlib.sha256()
-    for part in (listening_prompt, scoring_prompt, config.LISTENING_MODEL, config.SCORING_MODEL,
-                 config.LISTENING_THINKING, config.SCORING_THINKING, kb.load()[1], config.KB_MODE,
-                 ",".join(config.KB_ALWAYS_INCLUDE), str(config.KB_MAX_SECTIONS)):
+    for part in (listening_prompt, scoring_prompt, listening.model, scoring.model,
+                 listening.thinking, scoring.thinking, kb.load()[1], config.KB_MODE,
+                 ",".join(config.KB_ALWAYS_INCLUDE), str(config.KB_MAX_SECTIONS),
+                 listening.provider, scoring.provider, str(scoring.audio)):
         h.update(part.encode("utf-8"))
         h.update(b"\x00")
     return h.hexdigest()[:10]

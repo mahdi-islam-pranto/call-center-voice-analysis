@@ -12,6 +12,7 @@ after a change. Knowledge files are re-read for every call; restart after editin
 """
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -32,6 +33,56 @@ LISTENING_THINKING = os.environ.get("QC_LISTENING_THINKING", "low")
 SCORING_THINKING = os.environ.get("QC_SCORING_THINKING", "medium")
 TEMPERATURE = os.environ.get("QC_TEMPERATURE", "").strip()  # blank = model default (recommended for Gemini 3+)
 LLM_RETRIES = int(os.environ.get("QC_LLM_RETRIES", "2"))
+# Seconds before a model request is abandoned and retried (a hung request otherwise blocks a worker slot for good).
+LLM_TIMEOUT = float(os.environ.get("QC_LLM_TIMEOUT", "300"))
+
+# Who runs each pass:
+#   gemini     - Google Gemini API (GOOGLE_API_KEY). Audio and text.
+#   openrouter - OpenRouter (OPENROUTER_API_KEY), e.g. qwen/qwen3.8-omni-flash. Audio only with an audio model.
+#   openai     - OpenAI API (OPENAI_API_KEY), e.g. gpt-6-luna. Text only, so scoring only, with QC_SCORING_AUDIO=false.
+PROVIDERS = ("gemini", "openrouter", "openai")
+AUDIO_PROVIDERS = ("gemini", "openrouter")
+LISTENING_PROVIDER = os.environ.get("QC_LISTENING_PROVIDER", "gemini").strip().lower() or "gemini"
+SCORING_PROVIDER = os.environ.get("QC_SCORING_PROVIDER", "gemini").strip().lower() or "gemini"
+# true = the scoring pass gets the recording as well as the listening notes (the original behaviour).
+# false = it scores from the listening notes only (transcript, events, voice notes): text-only, far fewer input
+# tokens, and any text model can score. Tone, energy and pronunciation then come from the listening pass alone.
+SCORING_AUDIO = os.environ.get("QC_SCORING_AUDIO", "true").strip().lower() in ("1", "true", "yes")
+OPENROUTER_BASE_URL = os.environ.get("QC_OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+# Upper limit on reply tokens for OpenAI / OpenRouter models (blank = the provider's default).
+MAX_OUTPUT_TOKENS = int(os.environ.get("QC_MAX_OUTPUT_TOKENS", "32000") or 0) or None
+
+
+def model_setup_errors(listening_provider: str, scoring_provider: str, scoring_audio: bool) -> list[str]:
+    """What is wrong with a provider combination (empty = fine)."""
+    errors = [f"Unknown provider '{p}' (use one of: {', '.join(PROVIDERS)})."
+              for p in dict.fromkeys((listening_provider, scoring_provider)) if p not in PROVIDERS]
+    if listening_provider in PROVIDERS and listening_provider not in AUDIO_PROVIDERS:
+        errors.append(f"The listening pass needs an audio model: QC_LISTENING_PROVIDER cannot be '{listening_provider}'.")
+    if scoring_audio and scoring_provider in PROVIDERS and scoring_provider not in AUDIO_PROVIDERS:
+        errors.append(f"'{scoring_provider}' models are used text-only here: set QC_SCORING_AUDIO=false to score with them.")
+    return errors
+
+
+_errors = model_setup_errors(LISTENING_PROVIDER, SCORING_PROVIDER, SCORING_AUDIO)
+if _errors:
+    raise ValueError(".env model settings: " + " ".join(_errors))
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """One pass's model. audio = the recording is sent with the request."""
+    provider: str
+    model: str
+    thinking: str = ""
+    audio: bool = True
+
+    def label(self) -> str:
+        return f"{self.provider}:{self.model}" + ("" if self.audio else " (text-only)") + (f" [{self.thinking}]" if self.thinking else "")
+
+
+LISTENING = ModelSpec(LISTENING_PROVIDER, LISTENING_MODEL, LISTENING_THINKING, True)
+SCORING = ModelSpec(SCORING_PROVIDER, SCORING_MODEL, SCORING_THINKING, SCORING_AUDIO)
 
 MAX_CONCURRENT_CALLS = int(os.environ.get("QC_MAX_CONCURRENCY", "4"))
 MAX_UPLOAD_MB = int(os.environ.get("QC_MAX_UPLOAD_MB", "20"))
@@ -56,9 +107,10 @@ def _price(name: str) -> Optional[float]:
     return float(value) if value else None
 
 
-# Gemini prices in USD per 1M tokens, per pass (copy them from Google's pricing page for the models above).
+# Prices in USD per 1M tokens, per pass (copy them from the provider's pricing page for the models above).
 # Blank = tokens are still saved, but no cost is calculated. AUDIO_INPUT blank = same as INPUT.
-# Gemini does not report audio tokens separately, so they are estimated at AUDIO_TOKENS_PER_SECOND.
+# Gemini does not report audio tokens separately, so they are estimated at AUDIO_TOKENS_PER_SECOND
+# (OpenRouter's count is used when it reports one). A text-only scoring pass has no audio tokens.
 PRICES: dict[str, dict[str, Optional[float]]] = {
     p: {"input": _price(f"QC_{p.upper()}_PRICE_INPUT"),
         "audio_input": _price(f"QC_{p.upper()}_PRICE_AUDIO_INPUT"),
@@ -78,6 +130,11 @@ KB_PATH = KNOWLEDGE_DIR / os.environ.get("QC_KB_FILE", "knowledge_base.md")
 KB_MODE = os.environ.get("QC_KB_MODE", "sections").strip().lower()
 KB_ALWAYS_INCLUDE = [s.strip() for s in os.environ.get("QC_KB_ALWAYS_INCLUDE", "A.9,R.1,R.3").split(",") if s.strip()]
 KB_MAX_SECTIONS = int(os.environ.get("QC_KB_MAX_SECTIONS", "10"))
+# GoZayaan CE Scenario Library & Handling Guide (knowledge/scenario_guide.md, made by import_scenarios.py):
+# the expected handling of each call type. The listening pass names the scenario(s) the call matches
+# and the scoring pass checks the agent's handling against their steps. Blank = not used.
+SCENARIO_PATH = KNOWLEDGE_DIR / os.environ.get("QC_SCENARIO_FILE", "scenario_guide.md")
+MAX_SCENARIOS = int(os.environ.get("QC_MAX_SCENARIOS", "3"))
 
 # A hold at least this long is reported as a long hold.
 LONG_HOLD_SECONDS = 60
@@ -117,6 +174,20 @@ def _load_rubric() -> tuple[list[Criterion], dict[str, float], list[str], dict]:
 
 
 CRITERIA, SCORES, CALL_TYPES, QA_SATISFACTION_RULE = _load_rubric()
+
+
+def _load_fact_rules() -> tuple[dict, list[dict]]:
+    """rubric.yaml: fact_rules (applied in code after scoring) and pronunciation_watch_list."""
+    data = yaml.safe_load(RUBRIC_PATH.read_text(encoding="utf-8"))
+    watch = []
+    for w in data.get("pronunciation_watch_list") or []:
+        wrong = [re.compile(p, re.IGNORECASE) for p in (w.get("wrong") or [])]
+        watch.append({"word": w["word"], "correct": w.get("correct") or "", "heard_wrong": w.get("heard_wrong") or [],
+                      "wrong": wrong})
+    return data.get("fact_rules") or {}, watch
+
+
+FACT_RULES, PRONUNCIATION_WATCH_LIST = _load_fact_rules()
 CRITERION_BY_KEY = {c.key: c for c in CRITERIA}
 MAX_SCORE = len(CRITERIA) * max(SCORES.values())
 
@@ -142,8 +213,8 @@ def load_knowledge() -> tuple[str, str]:
     """Returns (policies, calibration rulings). Every .md file except the rulings counts as policy."""
     policies, rulings = [], ""
     for path in sorted(KNOWLEDGE_DIR.glob("*.md")):
-        if path.resolve() == KB_PATH.resolve():
-            continue  # the large knowledge base is handled by kb.py
+        if path.resolve() in (KB_PATH.resolve(), SCENARIO_PATH.resolve()):
+            continue  # the knowledge base and the scenario guide are handled by kb.py
         text = _clean_markdown(path.read_text(encoding="utf-8"))
         if not text:
             continue
